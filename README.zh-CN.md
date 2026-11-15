@@ -21,7 +21,7 @@ Disc Diffraction Studio 是一款 Windows 应用，可以将图片和视频转�
 
 以下视频拍摄于实际刻录的 DVD-R，展示转动或倾斜光盘时的衍射成像效果，并附有原始素材供对照。
 
-https://github.com/user-attachments/assets/20331b4f-6c16-4b63-b71e-eea4fb4867dc
+https://github.com/user-attachments/assets/dea98fa6-c591-4fb2-952d-a93a5536e05d
 
 ## 原理
 
