@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# build output
+build/
+dist/
+desktop/a/
+desktop/.dotnet_home/
+desktop/nuget.local.config
+**/bin/
+**/obj/
+.vs/
+
+# models and samples downloaded by scripts/fetch_models.py (large; not kept in git)
+tools/
+
+# your own work: projects, exported images, burn records, local caches
+projects/
+output/
+*.iso
+*_cells.npz
+*_layout.json
+*_layout.md
+*_design.png
+data/string_carriers_local.json

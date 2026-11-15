@@ -1,0 +1,6 @@
+numpy>=1.24
+scipy>=1.10
+pillow>=9.0          # pictures, previews
+imageio-ffmpeg>=0.5  # importing video (brings its own ffmpeg)
+onnxruntime>=1.20    # one photograph made into a stereo pair (the model: scripts/fetch_models.py)
+pyinstaller>=6.0     # packaging the engine (scripts/build_engine.py)

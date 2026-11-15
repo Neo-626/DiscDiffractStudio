@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Disc Diffraction Studio: the window; the computing is the Python engine (scripts/holo_engine.py, packaged as engine\DiscDiffractStudioEngine.exe). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>DiscDiffractStudio</AssemblyName>
+    <RootNamespace>DiscDiffractStudio</RootNamespace>
+    <Version>0.9.5</Version>
+    <Product>Disc Diffraction Studio</Product>
+    <AssemblyTitle>Disc Diffraction Studio</AssemblyTitle>
+    <Company>Disc Diffraction Studio</Company>
+    <Description>Disc Diffraction Studio: stereo pictures, animations and color pictures burned onto DVD-R as diffraction gratings</Description>
+    <Copyright>GPL-3.0-or-later</Copyright>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- the English texts of the window and the user guide -->
+    <EmbeddedResource Include="..\..\data\lang_en.json" LogicalName="lang_en.json" />
+    <EmbeddedResource Include="..\..\data\guide_zh.html" LogicalName="guide_zh.html" />
+    <EmbeddedResource Include="..\..\data\guide_en.html" LogicalName="guide_en.html" />
+  </ItemGroup>
+</Project>
