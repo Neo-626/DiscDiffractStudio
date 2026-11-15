@@ -22,6 +22,13 @@
     <Deterministic>true</Deterministic>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
   </PropertyGroup>
+  <!-- the one-file program (build.ps1 portable): the packaged engine, the licenses and the guides go inside the exe and
+       are unpacked once, on the first start, into %TEMP%\.net\DiscDiffractStudio\ -->
+  <ItemGroup Condition="'$(PortableFrom)' != ''">
+    <Content Include="$(PortableFrom)\engine\**\*" LinkBase="engine" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PortableFrom)\licenses\**\*" LinkBase="licenses" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(PortableFrom)\LICENSE;$(PortableFrom)\THIRD-PARTY-NOTICES.md;$(PortableFrom)\*.html" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup>
     <!-- the English texts of the window and the user guide -->
     <EmbeddedResource Include="..\..\data\lang_en.json" LogicalName="lang_en.json" />

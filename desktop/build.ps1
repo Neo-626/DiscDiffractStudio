@@ -3,6 +3,8 @@
 #   .\build.ps1 run [args]      start the built program
 #   .\build.ps1 publish        self-contained folder dist\DiscDiffractStudio (the engine goes into its engine\ folder:
 #                               scripts\build_engine.py)
+#   .\build.ps1 portable [dir]  one DiscDiffractStudio.exe in dist\DiscDiffractStudio-portable, holding the folder made by
+#                               publish (default dist\DiscDiffractStudio, with its engine); unpacked once on the first start
 # The SDK: `dotnet` on the PATH, or the dotnet.exe named by HOLO_DOTNET (an SDK unpacked somewhere, used as it is).
 # A NuGet configuration of your own (an offline package cache, say) is used when desktop\nuget.local.config exists;
 # otherwise the default package source (nuget.org) restores the runtime packs a self-contained publish needs.
@@ -45,6 +47,17 @@ switch ($Task) {
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $out = Join-Path (Split-Path $root) 'dist\DiscDiffractStudio'
         & $dn publish $proj -c Release -r win-x64 --self-contained true --no-restore --artifacts-path $art -o $out -nodeReuse:false -p:UseSharedCompilation=false
+        exit $LASTEXITCODE
+    }
+    'portable' {
+        $from = if ($Rest) { (Resolve-Path $Rest[0]).Path } else { Join-Path (Split-Path $root) 'dist\DiscDiffractStudio' }
+        if (-not (Test-Path (Join-Path $from 'engine\DiscDiffractStudioEngine.exe'))) { throw "no packaged engine in $from (publish and scripts\build_engine.py first)" }
+        & $dn restore $proj -r win-x64 @cfg --artifacts-path $art -p:NuGetAudit=false
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $out = Join-Path (Split-Path $root) 'dist\DiscDiffractStudio-portable'
+        if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+        & $dn publish $proj -c Release -r win-x64 --self-contained true --no-restore --artifacts-path $art -o $out -nodeReuse:false -p:UseSharedCompilation=false `
+            -p:PublishSingleFile=true -p:IncludeAllContentForSelfExtract=true -p:EnableCompressionInSingleFile=true "-p:PortableFrom=$from"
         exit $LASTEXITCODE
     }
     default { throw "unknown task $Task" }
