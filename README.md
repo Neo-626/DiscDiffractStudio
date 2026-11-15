@@ -23,7 +23,7 @@ Supported media: new, blank, single-layer DVD-R (4.7 GB) only.
 
 Recorded from a burned DVD-R, showing how the diffraction images change as the disc is turned or tilted. Source images are shown alongside the disc for comparison.
 
-https://github.com/user-attachments/assets/20331b4f-6c16-4b63-b71e-eea4fb4867dc
+https://github.com/user-attachments/assets/dea98fa6-c591-4fb2-952d-a93a5536e05d
 
 ## How it works
 
