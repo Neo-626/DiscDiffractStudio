@@ -1,0 +1,4 @@
+# The user guides are generated from the READMEs, with their pictures embedded.
+# Marked as generated so that GitHub leaves them out of the language statistics.
+data/guide_zh.html linguist-generated=true
+data/guide_en.html linguist-generated=true
