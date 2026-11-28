@@ -1,4 +1,4 @@
-"""Import: from what the user has (pictures, a folder of frames, a GIF, a video, a .npy stack) to an object of
+"""Import: from source material (pictures, a folder of frames, a GIF, a video, a .npy stack) to an object of
 a project.
 
   probe(source)             what it is and how many frames it has
@@ -21,7 +21,7 @@ import re
 import numpy as np
 
 from . import frames
-from .presets import ANIMATION_STEPS, ProjectError
+from .presets import ANIMATION_STEPS, MAX_FRAMES, ProjectError
 
 # a JSON file where what probe() found out about videos is kept between runs, by path, size and time (counting a
 # video's frames decodes all of it, seconds for a long one); None keeps nothing. The desktop program sets it.
@@ -30,6 +30,7 @@ _kept = None
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".wmv", ".mpg", ".mpeg", ".flv")
+MODEL_EXT = (".glb", ".gltf", ".vrm")
 BAND = (8 / 240, 60 / 240)             # rows of the frame (as fractions of its height) that auto_converge keeps still
 # the parts of a picture an automatic convergence can keep on the disc surface: converge "auto" is "top",
 # "auto:middle", "auto:bottom", "auto:whole" the others (what lies on the surface is what stays sharpest)
@@ -101,6 +102,14 @@ def probe(source):
         return {"kind": "stack", "frames": int(a.shape[0]), "size": (a.shape[2], a.shape[1])}
     if ext in VIDEO_EXT:
         return _video_info(source)
+    if ext in MODEL_EXT:                                   # a 3D model (dvdgrating.model3d): one "frame", its own window
+        from .model3d.scene import ModelError, open_model
+        try:
+            m = open_model(source)
+        except ModelError as e:
+            raise ProjectError(str(e)) from None
+        return {"kind": "model", "frames": 1, "size": (1, 1), "triangles": int(len(m.pos)),
+                "animations": len(m.animations)}
     try:
         with Image.open(source) as im:
             n = getattr(im, "n_frames", 1)
@@ -193,8 +202,8 @@ def _video_frames(path, indices, fps, size=None):
 
 
 def video_strip(path, size, step=1, limit=None):
-    """Every `step`-th frame of a video, read in one pass (not one seek per frame: 72 frames of 1080 x 1080 took
-    8.5 s that way), scaled to `size` (w, h) while decoding: [(frame number, (h, w, 3) uint8)].
+    """Every `step`-th frame of a video, read in one pass (one seek per frame is far slower), scaled to `size`
+    (w, h) while decoding: [(frame number, (h, w, 3) uint8)].
     For the window's frame picker; the frames a project takes are still read by _video_frames."""
     ff = _ffmpeg()
     reader = ff.read_frames(path, output_params=["-vf", f"scale={size[0]}:{size[1]}"])
@@ -213,7 +222,7 @@ def video_strip(path, size, step=1, limit=None):
 
 
 def check_pick(pick, n_frames, preset=None):
-    """The frame numbers a user chose (in the order they are to be used), checked: whole numbers within the
+    """Frame numbers chosen by hand (in the order they are to be used), checked: whole numbers within the
     source, as many as the preset takes. Returns them as a list of ints; ProjectError in plain words otherwise."""
     try:
         picks = [int(v) for v in pick]
@@ -227,7 +236,8 @@ def check_pick(pick, n_frames, preset=None):
     if bad:
         raise ProjectError(f"第 {bad[0]} 帧不在素材里：素材有第 0 到第 {n_frames - 1} 帧。")
     # 彩色: 6, 9 with the wide carrier range, 2 colour pictures: which of them depends on the object (server checks it)
-    need = {"stereo": (2,), "flip": (2,), "colorflip": (2,), "single": (1,), "animation": tuple(range(2, 9))}.get(preset)
+    # 黑白动画: 2 to MAX_FRAMES
+    need = {"stereo": (2,), "flip": (2,), "colorflip": (2,), "single": (1,), "animation": tuple(range(2, MAX_FRAMES + 1))}.get(preset)
     if need is not None and len(picks) not in need:
         names = {"stereo": "立体", "flip": "黑白两帧切换", "colorflip": "彩色两帧切换", "single": "单张图", "color": "彩色动画", "animation": "黑白动画"}
         want = "、".join(str(v) for v in need) if len(need) < 4 else f"{need[0]} 到 {need[-1]}"
@@ -405,7 +415,7 @@ def import_object(source, preset, base, slot=12, count=None, first=0, last=None,
     <base>/assets/<the source's name>). converge: None, a number of mm per frame, "auto" (the top of the
     picture stays on the disc surface) or "auto:middle" / "auto:bottom" / "auto:whole" (see REGIONS).
     tint: {"mask": picture, "view": n, "color": ...} as in a project file; the mask path is made relative.
-    pick: the frame numbers the user chose themself, in order (instead of count, first and last).
+    pick: frame numbers chosen by hand, in order (instead of count, first and last).
     own_colour: without a tint, a frame that is grey but for a coloured part is tinted there (own_colour_tint)."""
     info = probe(source)
     if pick:
@@ -475,7 +485,7 @@ def import_object(source, preset, base, slot=12, count=None, first=0, last=None,
 
 
 OWN_COLOUR_PRESETS = ("flip", "animation")    # two frames: the second one's view (0xB9) can be tinted
-# Only the second view can: its carrier 0xB9 has its red and blue carriers at 12.02T and 8.92T, inside the tested
+# Only the second view can: its carrier 0xB9 has its red and blue carriers at 12.02T and 8.92T, inside the usable
 # 8T .. 17.24T; the first view's 0x92 (also a single picture's) would need 18.03T for red.
 TINTABLE = 1
 

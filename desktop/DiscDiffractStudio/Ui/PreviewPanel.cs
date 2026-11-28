@@ -9,33 +9,68 @@ public sealed class PreviewPanel : UserControl
 {
     readonly Label title = new() { Text = "衍射预览", Font = Theme.Bold, AutoSize = true, ForeColor = Theme.SectionText };
     readonly Label state = new() { AutoSize = true, ForeColor = Theme.Muted };
-    readonly Label note = new() { Text = "观看模型：设计姿势下的左眼 | 右眼（不是实盘）", AutoSize = true, ForeColor = Theme.Muted };
+    readonly Label note = new() { Text = "左眼 | 右眼", AutoSize = true, ForeColor = Theme.Muted };
     readonly Picture picture = new();
     readonly Label turnLabel = new() { Text = "左右转", AutoSize = true, ForeColor = Theme.Text };
     readonly Label tiltLabel = new() { Text = "俯仰", AutoSize = true, ForeColor = Theme.Text };
     readonly QuietTrackBar turn = new() { Minimum = -150, Maximum = 150, SmallChange = 5, LargeChange = 25 };
     readonly QuietTrackBar tilt = new() { Minimum = -150, Maximum = 150, SmallChange = 5, LargeChange = 25 };
     readonly Label angles = new() { AutoSize = true, ForeColor = Theme.Muted };
+    // 转盘: the disc turned in its own plane (its face kept toward the viewer, as a steering wheel is turned), for the
+    // parts of a picture written for that, by as much as each part needs, either way round. Shown only for such a
+    // picture; right: clockwise.
+    readonly Label spinLabel = new() { Text = "转盘", AutoSize = true, ForeColor = Theme.Text, Visible = false };
+    readonly QuietTrackBar spin = new() { Minimum = -90, Maximum = 90, SmallChange = 1, LargeChange = 5, Visible = false };
     readonly Button reset;
 
-    /// <summary>The pose changed (a slider moved, or back to the design pose).</summary>
+    /// <summary>The pose changed (a slider moved, the disc spun, or back to the design pose).</summary>
     public event Action? PoseChanged;
 
     public PreviewPanel()
     {
         BackColor = Theme.Card;
         Padding = new Padding(10, 8, 10, 8);
-        reset = LayoutUi.Button("回到设计姿势", () => { SetPose(0, 0); PoseChanged?.Invoke(); });
+        reset = LayoutUi.Button("回到设计姿势", () => { SetPose(0, 0); spin.Value = Math.Clamp(0, spin.Minimum, spin.Maximum); PoseChanged?.Invoke(); });
         reset.Margin = Padding.Empty;
-        Controls.AddRange([title, state, note, picture, turnLabel, turn, tiltLabel, tilt, angles, reset]);
+        Controls.AddRange([title, state, note, picture, turnLabel, turn, tiltLabel, tilt, spinLabel, spin, angles, reset]);
         turn.Scroll += (_, _) => Moved();
         tilt.Scroll += (_, _) => Moved();
+        spin.Scroll += (_, _) => Moved();
         ShowAngles();
         Blank();
     }
 
     public double Turn => turn.Value / 10.0;
     public double Tilt => tilt.Value / 10.0;
+    /// <summary>How far the disc is turned in its own plane, degrees (clockwise positive; only offered for a picture that
+    /// has a part written for it, else 0).</summary>
+    public double Spin => spin.Visible ? spin.Value : 0.0;
+    internal QuietTrackBar SpinBar => spin;
+
+    /// <summary>Offer 转盘 over these turns (degrees; counter-clockwise least ≤ 0 ≤ clockwise most), or not (both 0: the
+    /// selected picture has no part written for a turned disc).</summary>
+    public void OfferSpin(double least, double most)
+    {
+        bool on = least < 0 || most > 0;
+        int lo = on ? (int)Math.Floor(Math.Min(least, 0)) : 0, hi = on ? (int)Math.Ceiling(Math.Max(most, 0)) : 0;
+        if (spin.Visible == on && spin.Minimum == lo && spin.Maximum == hi) return;
+        if (!on) spin.Value = Math.Clamp(0, spin.Minimum, spin.Maximum);
+        else
+        {
+            int now = spin.Value;
+            spin.Minimum = Math.Min(lo, now);                  // (the order keeps Minimum <= Value <= Maximum throughout)
+            spin.Maximum = Math.Max(hi, now);
+            spin.Value = Math.Clamp(now, lo, hi);
+            spin.Minimum = lo;
+            spin.Maximum = hi;
+            spin.SmallChange = 1;
+            spin.LargeChange = 5;
+            spin.TickFrequency = 15;
+        }
+        spin.Visible = spinLabel.Visible = on;
+        ShowAngles();
+        PerformLayout();
+    }
     public bool Coarse => picture.Coarse;
     public bool HasImage => picture.Image is not null;
     public string StateText => state.Text;
@@ -54,7 +89,8 @@ public sealed class PreviewPanel : UserControl
         PoseChanged?.Invoke();
     }
 
-    void ShowAngles() => angles.Text = $"左右转 {Turn:+0.0;-0.0;+0.0}°，俯仰 {Tilt:+0.0;-0.0;+0.0}°";
+    void ShowAngles() => angles.Text = $"左右转 {Turn:+0.0;-0.0;+0.0}°，俯仰 {Tilt:+0.0;-0.0;+0.0}°"
+        + (spin.Visible ? (Spin == 0 ? "，转盘 0°" : $"，转盘往{(Spin > 0 ? "右" : "左")} {Math.Abs(Spin):0}°") : "");
 
     /// <summary>No picture: a line of text instead (nothing selected, an error, …).</summary>
     public void Blank(string text = "选中一个对象，这里显示两只眼睛看到的样子。")
@@ -103,7 +139,7 @@ public sealed class PreviewPanel : UserControl
 
     Bitmap? shownLeft, shownRight;
 
-    /// <summary>The two eyes' pictures (the panel owns them from now on).</summary>
+    /// <summary>The two eyes' pictures (the panel takes ownership of them).</summary>
     public void ShowImages(Bitmap left, Bitmap right, bool coarse)
     {
         int gap = 6;
@@ -134,7 +170,8 @@ public sealed class PreviewPanel : UserControl
             if (reset is null) return 0;
             int gap = LayoutUi.Px(this, 4);
             return Height - DisplayRectangle.Height + title.PreferredHeight + note.PreferredHeight + 4 * gap + LayoutUi.Px(this, 60)
-                   + LayoutUi.Px(this, 28) + reset.PreferredSize.Height + LayoutUi.Px(this, 2);
+                   + LayoutUi.Px(this, 28) + reset.PreferredSize.Height + LayoutUi.Px(this, 2)
+                   + (spin.Visible ? LayoutUi.Px(this, 28) + gap : 0);
         }
     }
 
@@ -153,7 +190,8 @@ public sealed class PreviewPanel : UserControl
         note.Location = new Point(x, y);
         y += note.PreferredHeight + gap;
         int trackH = LayoutUi.Px(this, 28);
-        int bottom = r.Bottom - reset.PreferredSize.Height - angles.PreferredHeight - trackH - 2 * gap;
+        int spinH = spin.Visible ? trackH + gap : 0;                    // its own row under the sliders
+        int bottom = r.Bottom - reset.PreferredSize.Height - angles.PreferredHeight - trackH - 2 * gap - spinH;
         int picH = Math.Max(LayoutUi.Px(this, 60), bottom - y);
         picture.SetBounds(x, y, w, picH);
         y += picH + gap;
@@ -164,6 +202,13 @@ public sealed class PreviewPanel : UserControl
         tiltLabel.Location = new Point(x + half + LayoutUi.Px(this, 8), y + (trackH - tiltLabel.PreferredHeight) / 2);
         tilt.SetBounds(x + half + LayoutUi.Px(this, 8) + lw, y, Math.Max(20, half - lw), trackH);
         y += trackH;
+        if (spin.Visible)
+        {
+            int sw = Math.Max(lw, spinLabel.PreferredWidth + LayoutUi.Px(this, 4));
+            spinLabel.Location = new Point(x, y + gap + (trackH - spinLabel.PreferredHeight) / 2);
+            spin.SetBounds(x + sw, y + gap, Math.Max(20, w - sw), trackH);
+            y += spinH;
+        }
         angles.Location = new Point(x, y + (reset.PreferredSize.Height - angles.PreferredHeight) / 2 + gap);
         reset.SetBounds(r.Right - reset.PreferredSize.Width, y + gap, reset.PreferredSize.Width, reset.PreferredSize.Height);
     }

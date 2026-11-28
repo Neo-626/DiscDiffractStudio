@@ -13,9 +13,8 @@ namespace DiscDiffractStudio.Model;
 /// (under a millisecond for 480 x 480); show PictureFinish's exact result when the slider is let go.
 /// <para>The 33 levels of each channel are not evenly spread: level = 255 (i / 32)^1.5, rounded to a whole 8-bit
 /// level (0, 1, 4, 7, 11, 16, ... 231, 243, 255), so they are 1 to 5 levels apart in the darks, where the
-/// adjustments bend most, and 12 at the top. Tried on sample pictures against even steps, extra
-/// nodes near black and other exponents: exponents 1.45 to 1.6 were best (mean error 0.124 levels against 0.191
-/// for even steps, 99th percentile 2 against 3). Pixels on a node level get the exact result.</para>
+/// adjustments bend most, and 12 at the top. Exponents 1.45 to 1.6 give the smallest interpolation error (mean
+/// 0.124 levels against 0.191 for even steps). Pixels on a node level get the exact result.</para>
 /// </summary>
 public sealed class AdjustLut
 {

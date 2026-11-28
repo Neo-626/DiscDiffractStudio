@@ -22,7 +22,7 @@ public sealed class AdjustPanel : VerticalStack
     readonly Dictionary<string, AdjustmentSlider> sliders = [];
     readonly Dictionary<string, AdjustmentSlider> bands = [];
     readonly ComboBox curve = new QuietComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 0, 0, 4) };
-    readonly CheckBox hslOpen = new() { Text = "分色调整（每种颜色单独调）", AutoSize = true, Margin = new Padding(0, 6, 0, 2) };
+    readonly CheckBox hslOpen = new() { Text = "分色调整", AutoSize = true, Margin = new Padding(0, 6, 0, 2) };
     readonly VerticalStack hslBox = new() { Visible = false, BackColor = Theme.Card };
     readonly RadioButton[] tabs;
     readonly Label note = new() { AutoSize = true, ForeColor = Theme.Muted, Margin = new Padding(0, 6, 0, 2) };
@@ -136,7 +136,7 @@ public sealed class AdjustPanel : VerticalStack
             int c = layer?.CurvePreset switch { "medium" => 1, "strong" => 2, null when layer?.CurvePoints is not null => 3, _ => 0 };
             if (c == 3)
             {
-                if (curve.Items.Count == 3) curve.Items.Add("自定（工程文件里写的）");
+                if (curve.Items.Count == 3) curve.Items.Add("自定");
             }
             else if (curve.Items.Count == 4) curve.Items.RemoveAt(3);
             curve.SelectedIndex = c;
@@ -147,7 +147,7 @@ public sealed class AdjustPanel : VerticalStack
                         if (layer.Hsl(k)[b] != 0) Band(Adjust.Bands[b])[Adjust.HslKeys[k]] = layer.Hsl(k)[b];
             if (layer?.HasHsl == true && !hslOpen.Checked) hslOpen.Checked = true;
             ShowBands();
-            bool auto = adjust is JsonObject o && o["auto"] is JsonObject;
+            bool auto = adjust is JsonObject o && StillAuto(o);
             note.Text = auto ? "曝光和阴影是“自动拉亮”算的，可以再调。拖动滑块时盘面上立即显示效果；双击滑块回到 0。"
                              : "拖动滑块时盘面上立即显示效果，松手后写进工程；双击滑块回到 0。";
         }
@@ -190,8 +190,28 @@ public sealed class AdjustPanel : VerticalStack
             if (vals.Count > 0) h[band] = vals;
         }
         if (h.Count > 0) o["hsl"] = h;
-        if (current is JsonObject cj && cj["auto"] is JsonObject auto && (o.ContainsKey("exposure") || o.ContainsKey("shadows"))) o["auto"] = auto.DeepClone();
+        if (current is JsonObject cj && cj["auto"] is JsonObject auto && (o.ContainsKey("exposure") || o.ContainsKey("shadows")))
+        {
+            o["auto"] = auto.DeepClone();
+            if (!StillAuto(o)) o.Remove("auto");                // exposure or shadows changed by hand: not automatic now
+        }
         try { return Adjust.Normalise(o)?.ToJson(); }
         catch (AdjustError) { return null; }
+    }
+
+    /// <summary>The adjustments still hold the numbers 自动拉亮 gave (a record without them is taken at its
+    /// word).</summary>
+    static bool StillAuto(JsonObject o)
+    {
+        if (o["auto"] is not JsonObject a) return false;
+        if (a["values"] is not JsonObject v) return true;
+        // within half a slider step: the slider's own rounding (exposure in 0.05 EV, the automatic number in 0.01) is
+        // not a change by hand
+        foreach (var (key, _, _, _, step, _) in Basic.Where(b => b.Key is "exposure" or "shadows"))
+        {
+            double want = Reply.D(v[key]) ?? 0, have = Reply.D(o[key]) ?? 0;
+            if (Math.Abs(want - have) > step / 2 + 1e-6) return false;
+        }
+        return true;
     }
 }

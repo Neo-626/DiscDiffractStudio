@@ -4,7 +4,7 @@ namespace DiscDiffractStudio.Ui;
 /// Everything here is used on the window's thread.</summary>
 public interface IStudioHost
 {
-    /// <summary>The owner for dialogs and message boxes.</summary>
+    /// <summary>The parent window for dialogs and message boxes.</summary>
     IWin32Window Window { get; }
 
     /// <summary>The project open now (it can be another one after 打开/新建: look it up again rather than keeping it).</summary>
@@ -29,7 +29,7 @@ public interface IStudioHost
     void SetStatus(string text);
 
     /// <summary>Asks to save unsaved changes (是/否/取消; a project never saved asks where): `why` is said in the
-    /// question. False when the user cancelled (or saving failed); true otherwise, also when nothing needed saving.</summary>
+    /// question. False when cancelled (or saving failed); true otherwise, also when nothing needed saving.</summary>
     bool SaveFirst(string why);
 }
 

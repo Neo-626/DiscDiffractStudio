@@ -464,7 +464,7 @@ public static class Geo
         bool sideways = s is 12 or 6;
         if (Ui.Lang.English)
         {
-            string howEn = sideways ? "turn the disc left and right (Stereo, B&W animation, Color animation)" : "tilt the disc back and forth (B&W flip, Color flip)";
+            string howEn = sideways ? "turn the disc left and right" : "tilt the disc up and down";
             double tEn = Wrap360(f.Turn);
             string en = $"Arrow {Py.Fixed(f.Arrow, 1)}°: " + (tEn < 0.05 || tEn > 359.95 ? $"upright, {howEn}"
                         : $"when viewing, turn the disc {DiscTurnWords(tEn)}, point the arrow toward yourself, then {howEn}");
@@ -472,7 +472,7 @@ public static class Geo
                 en += $"; {Py.Fixed(Math.Abs(o), 0)}° off the best direction" + (sideways ? $", the two eyes keep about {Py.Fixed(Math.Cos(Radians(Math.Abs(o))) * 100, 0)}% of their difference" : "");
             return en;
         }
-        string how = sideways ? "左右转盘看（立体、黑白动画、彩色动画）" : "前后俯仰盘面看（黑白两帧切换、彩色两帧切换）";
+        string how = sideways ? "左右转盘看" : "上下俯仰盘面看";
         string words = TurnWords(f.Turn);
         string text = $"箭头 {Py.Fixed(f.Arrow, 1)}°：" + (words.Length > 0 ? $"{words}，让箭头朝着自己，再{how}" : $"正放，{how}");
         if (Math.Abs(o) > SnapDeg)
@@ -580,10 +580,11 @@ public static class Geo
     }
 
     /// <summary>presets.view_note: how a picture of this effect sits with this arrow and how it is looked at, e.g.
-    /// "这幅图会斜着放（箭头背向盘心）：看的时候先把盘顺时针转 57°，让箭头朝着自己，再左右慢慢转盘。", and why when the
-    /// effect cannot be seen this way, or why it is not upright.</summary>
-    public static string ViewNote(string? preset, double cx, double cy, double arrow)
+    /// "这幅图会斜着放，箭头背向盘心：看的时候先把盘顺时针转 57°，让箭头朝着自己，再左右慢慢转盘。", and why it is not
+    /// upright (an effect this arrow cannot give is said by the hint rows).</summary>
+    public static string ViewNote(string? preset, double cx, double cy, double arrow, int laid = 0)
     {
+        if (laid != 0) return LaidNote(arrow, laid);
         if (Ui.Lang.English) return ViewNoteEn(preset, cx, cy, arrow);
         arrow = Py.Mod(arrow, 360.0);
         var kind = KindOf(cx, cy, arrow);
@@ -595,16 +596,40 @@ public static class Geo
         {
             string how = Off(turn, 180.0) < ArrowTol ? "倒着放" : Math.Min(Off(turn, 90.0), Off(turn, 270.0)) < ArrowTol ? "横着放" : "斜着放";
             string? name = ArrowName(cx, cy, arrow, 3.0);                // presets.view_note: arrow_name(c, arrow, 3.0)
-            text = $"这幅图会{how}" + (name is not null && name != "正放" ? $"（箭头{name}）" : "") + $"：看的时候先把盘{DiscTurnWords(turn)}，让箭头朝着自己，再{move}。";
+            text = $"这幅图会{how}" + (name is not null && name != "正放" ? $"，箭头{name}" : "") + $"：看的时候先把盘{DiscTurnWords(turn)}，让箭头朝着自己，再{move}。";
         }
         var need = Needs(preset);
-        if (need is not null && need != kind)
-            text += need == View.Turn ? $"{EffectName(preset)}要左右转着看，这个观看方向做不了：把箭头转到“指向盘心”或“背向盘心”。"
-                                      : $"{EffectName(preset)}要上下俯仰着看，这个观看方向做不了：把箭头转到“沿圆周”。";
-        else if (need is not null && Hypot(cx, cy) >= 0.5 && KindOf(cx, cy, Upright) != need)
+        // an effect this arrow cannot give: the hint row (彩色动画要左右转着看, 这样放没有立体感, ...) says so with its button
+        if (need is not null && need == kind && Hypot(cx, cy) >= 0.5 && KindOf(cx, cy, Upright) != need)
             text += (need == View.Turn ? "正着放在这里只能上下俯仰着看，" : "正着放在这里是左右转着看，") + $"做不了{EffectName(preset)}。";
         return text;
     }
+
+    /// <summary>presets._laid_note: a 3D model laid along the track (ModelArc.HeadSide) is stood up by turning
+    /// the disc a quarter less (head on the picture's right, side +1: the flashlight above its head) or more (side −1: the
+    /// flashlight below its feet) than its picture is turned, and looked at by tilting.</summary>
+    public static string LaidNote(double arrow, int side)
+    {
+        double net = Py.Mod(Py.Mod(arrow - Upright, 360.0) - (side > 0 ? 90.0 : -90.0), 360.0);
+        bool stands = Math.Min(net, 360.0 - net) < ArrowTol;
+        string text;
+        if (Ui.Lang.English)
+        {
+            string lampEn = side > 0 ? "above, over the figure's head" : "below, under the figure's feet";
+            text = stands
+                ? $"The figure stands upright on the disc: hold the flashlight {lampEn}, and slowly tilt the disc up and down."
+                : $"The figure lies on its side on the disc: when viewing, first turn the disc {DiscTurnWords(net)} so that the figure stands upright, hold the flashlight {lampEn}, then slowly tilt the disc up and down.";
+            return side > 0 ? text : text + LaidFlipHintEn;
+        }
+        string lamp = side > 0 ? "手电放在人物头顶上方" : "手电放在人物脚下方";
+        text = stands ? $"人物在盘上是正立的：{lamp}，看的时候上下慢慢俯仰盘面。"
+                      : $"人物横躺在盘上：看的时候先把盘{DiscTurnWords(net)}，让人物头朝上；{lamp}，再上下慢慢俯仰盘面。";
+        return side > 0 ? text : text + LaidFlipHint;
+    }
+
+    /// <summary>presets.LAID_FLIP_HINT.</summary>
+    public const string LaidFlipHint = "要手电在头顶，就在“选弧线…”里点“横躺”。";
+    const string LaidFlipHintEn = " For the flashlight above the head, choose \"Lay down\" in \"Adjust arc...\".";
 
     /// <summary>The names of the best directions in English (ArrowName gives them in Chinese, the rules compare those).</summary>
     public static string ArrowNameEn(string? name) => name switch
@@ -628,30 +653,27 @@ public static class Geo
         else
         {
             string? name = ArrowName(cx, cy, arrow, 3.0);
-            text = $"This picture will sit {LayEn(turn)}" + (name is not null && name != "正放" ? $" (arrow {ArrowNameEn(name)})" : "")
+            text = $"This picture will sit {LayEn(turn)}" + (name is not null && name != "正放" ? $", arrow {ArrowNameEn(name)}" : "")
                    + $": when viewing, first turn the disc {DiscTurnWords(turn)} so that the arrow points at you, then {move}.";
         }
         var need = Needs(preset);
-        if (need is not null && need != kind)
-            text += need == View.Turn ? $" {effect} is viewed by turning the disc left and right, which this viewing direction cannot give: turn the arrow to \"Toward center\" or \"Away from center\"."
-                                      : $" {effect} is viewed by tilting the disc up and down, which this viewing direction cannot give: turn the arrow to \"Along the circle\".";
-        else if (need is not null && Hypot(cx, cy) >= 0.5 && KindOf(cx, cy, Upright) != need)
+        if (need is not null && need == kind && Hypot(cx, cy) >= 0.5 && KindOf(cx, cy, Upright) != need)
             text += (need == View.Turn ? " Upright here, it could only be viewed by tilting the disc up and down," : " Upright here, it would be viewed by turning the disc left and right,") + $" so it cannot show {effect}.";
         return text;
     }
 
     /// <summary>The status line after an effect got another arrow (the engine's arrow_for "status"): "彩色动画要左右转着看：
-    /// 观看方向改成了背向盘心（看的时候先把盘顺时针转 57°）。"</summary>
+    /// 观看方向改成了背向盘心。"</summary>
     public static string ArrowStatus(string? preset, double cx, double cy, double arrow)
     {
         double turn = Py.Mod(arrow - Upright, 360.0);
         if (Ui.Lang.English)
         {
             string howEn = Off(turn, 0.0) < 0.05 ? "upright" : ArrowName(cx, cy, arrow) is { } n ? ArrowNameEn(n) : $"arrow {Py.Fixed(arrow, 1)}°";
-            return $"{NeedWords(preset)}: the viewing direction is now {howEn}" + (Off(turn, 0.0) >= 0.05 ? $" (when viewing, first turn the disc {DiscTurnWords(turn)})" : "") + ".";
+            return $"{NeedWords(preset)}: the viewing direction is now {howEn}.";
         }
         string how = Off(turn, 0.0) < 0.05 ? "正放" : ArrowName(cx, cy, arrow) ?? $"箭头 {Py.Fixed(arrow, 1)}°";
-        return $"{NeedWords(preset)}：观看方向改成了{how}" + (Off(turn, 0.0) >= 0.05 ? $"（看的时候先把盘{DiscTurnWords(turn)}）" : "") + "。";
+        return $"{NeedWords(preset)}：观看方向改成了{how}。";                  // how to turn the disc: in the view note
     }
 
     /// <summary>What an effect needs, said plainly ("彩色动画要左右转着看").</summary>
@@ -716,7 +738,7 @@ public static class Geo
         return null;
     }
 
-    /// <summary>"改成斜着放（箭头背向盘心），看的时候先把盘顺时针转 90°" or "改成正着放": what an automatic arrow did.</summary>
+    /// <summary>"改成斜着放，箭头背向盘心，看的时候先把盘顺时针转 90°" or "改成正着放": what an automatic arrow did.</summary>
     public static string ArrowChangeWords(Frame f)
     {
         double t = Py.Mod(Py.Round(f.Arrow, 1) - Upright, 360.0);
@@ -724,12 +746,12 @@ public static class Geo
         {
             if (Off(t, 0.0) < ArrowTol) return "now sits upright";
             string? relEn = Relation(f.CX, f.CY, f.Arrow);
-            return $"now sits {LayEn(t)}" + (relEn is null ? "" : $" (arrow {ArrowNameEn(relEn)})") + $"; when viewing, first turn the disc {DiscTurnWords(t)}";
+            return $"now sits {LayEn(t)}" + (relEn is null ? "" : $", arrow {ArrowNameEn(relEn)}") + $"; when viewing, first turn the disc {DiscTurnWords(t)}";
         }
         if (Off(t, 0.0) < ArrowTol) return "改成正着放";
         string lay = Off(t, 180.0) < ArrowTol ? "倒着放" : Math.Min(Off(t, 90.0), Off(t, 270.0)) < ArrowTol ? "横着放" : "斜着放";
         string? rel = Relation(f.CX, f.CY, f.Arrow);
-        return $"改成{lay}" + (rel is null ? "" : $"（箭头{rel}）") + $"，看的时候先把盘{DiscTurnWords(t)}";
+        return $"改成{lay}" + (rel is null ? "" : $"，箭头{rel}") + $"，看的时候先把盘{DiscTurnWords(t)}";
     }
 
     /// <summary>The crop of a picture whose content is turned on by `quarters` quarter turns clockwise:

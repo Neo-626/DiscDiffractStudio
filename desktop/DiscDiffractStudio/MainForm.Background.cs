@@ -16,6 +16,18 @@ public sealed partial class MainForm
     readonly System.Windows.Forms.Timer bgTimer = new() { Interval = 16 };
     bool bgAll = true;
     Dictionary<int, string> levels = [];
+    // for the checks: the object list's mark, and whether the last project check said `code` about object `name`
+    internal string? LevelOf(int k) => levels.TryGetValue(k, out var l) ? l : null;
+    internal bool Flagged(string name, string code) =>
+        (lastIssues ?? []).OfType<JsonObject>().Any(i => Js.Py(i["object"]) as string == name && Js.Py(i["code"]) as string == code);
+    /// <summary>Whether the last project check said `code` about the project itself (no object), for the checks.</summary>
+    internal bool ProjectFlagged(string code) =>
+        (lastIssues ?? []).OfType<JsonObject>().Any(i => Js.Py(i["object"]) is null && Js.Py(i["code"]) as string == code);
+    /// <summary>The messages of the project check about object k (every level), for the checks.</summary>
+    internal IEnumerable<string> HintTexts(int k) =>
+        k < 0 || k >= doc.Count ? [] :
+        (lastIssues ?? []).OfType<JsonObject>().Where(i => Js.Py(i["object"]) as string == doc.Info(k).Name)
+                          .Select(i => Js.Py(i["message"]) as string ?? "");
     IReadOnlyList<HintRow>? lastHints;
     (HoloDocument Doc, int Index)? hintsFor;
     (HoloDocument Doc, int Index)? previewFor;
@@ -43,6 +55,7 @@ public sealed partial class MainForm
         bool all = bgAll;
         bgAll = false;
         if (all) _ = AskIssues(d, rev);
+        if (all) UpdateRows(d);
         if (k is int i)
         {
             if (all) _ = AskHints(d, i);
@@ -53,6 +66,62 @@ public sealed partial class MainForm
     }
 
     static bool Unknown(EngineError e) => e.Message.Contains("不认识", StringComparison.Ordinal);
+
+    // ---- 管住纠错字节: where the solved rows go (engine "po_rows", holo/overlay.py), laid over the disc -------------------
+    string? rowsKey;
+    internal int RowsAnswers { get; private set; }
+    static readonly string[] PlaceKeys = ["slot", "center_mm", "size_mm", "radius_mm", "rotation", "drawn_for", "arrow_deg", "cell_mm"];
+
+    /// <summary>Only where the pictures are matters: asked again when a picture moves, turns or changes size, or the
+    /// calibration changes; switched off, the overlay goes.</summary>
+    void UpdateRows(HoloDocument d)
+    {
+        bool on = Js.Truthy((d.Data["writing"] as JsonObject)?["steer_po"]);
+        if (!on)
+        {
+            if (rowsKey is not null)
+            {
+                rowsKey = null;
+                canvas.SetRows(null, 0);
+                rowsNote.Text = "";
+                rowsNote.Visible = false;
+            }
+            return;
+        }
+        string key = (d.Data["calibration"]?.ToJsonString() ?? "") + "|" + d.Path + "|"
+                     + string.Join(";", d.Objects.OfType<JsonObject>().Select(o => string.Join(",", PlaceKeys.Select(k => o[k]?.ToJsonString() ?? ""))));
+        if (key == rowsKey) return;
+        rowsKey = key;
+        _ = AskRows(d, key);
+    }
+
+    async Task AskRows(HoloDocument d, string key)
+    {
+        try
+        {
+            var a = await engine.AskAsync("po_rows", Args(d, new JsonObject { ["px"] = 600 }), "po_rows");
+            if (d != doc || a.Stale || key != rowsKey || a.Result is not JsonObject r) return;
+            byte[] png = Convert.FromBase64String(Js.Py(r["png"]) as string ?? "");
+            Bitmap bmp;
+            using (var ms = new MemoryStream(png))
+            using (var read = new Bitmap(ms))
+                bmp = new Bitmap(read);
+            canvas.SetRows(bmp, Ui.Reply.D(r["extent_mm"]) ?? 60.0);
+            rowsNote.Text = Js.Py(r["hint"]) as string ?? "";
+            rowsNote.Visible = rowsNote.Text.Length > 0;
+            RowsAnswers++;
+        }
+        catch (EngineSuperseded) { }
+        catch (EngineError e)
+        {
+            if (d == doc && key == rowsKey)
+            {
+                rowsNote.Text = "解出来的字节放在哪里算不出来：" + e.Message;
+                rowsNote.Visible = true;
+            }
+        }
+        catch (Exception e) { Fault(e); }
+    }
 
     // ---- the project check: marks in the list and on the disc -----------------------------------------------------
     async Task AskIssues(HoloDocument d, int rev)
@@ -91,7 +160,7 @@ public sealed partial class MainForm
             }
             var errors = issues.OfType<JsonObject>().Where(i => Js.Py(i["level"]) as string == "error").ToList();
             if (errors.Count > 0 && canvas.Selected is null && d.Count > 0)
-                Status($"有 {errors.Count} 处错误，导出前要改：" + Plain(Js.Py(errors[0]["message"]) as string ?? ""));
+                Status($"有 {errors.Count} 处错误，生成 ISO 前要改：" + Plain(Js.Py(errors[0]["message"]) as string ?? ""));
             if (hintsKnown == false && hintsFor is { } h && h.Doc == d && canvas.Selected == h.Index) ShowFallbackHints(d, h.Index);
         }
         catch (EngineSuperseded) { }
@@ -153,15 +222,15 @@ public sealed partial class MainForm
         }
         var rows = new List<HintRow>();
         var errors = mine.Where(i => Js.Py(i["level"]) as string == "error").ToList();
-        foreach (var e in errors.Take(3)) rows.Add(new HintRow("error", "这幅图有错误（导出前要改）", Plain(Js.Py(e["message"]) as string ?? ""), null));
-        // what has not been on a real disc is not a hint
+        foreach (var e in errors.Take(3)) rows.Add(new HintRow("error", "这幅图有错误，生成 ISO 前要改", Plain(Js.Py(e["message"]) as string ?? ""), null));
+        // only errors: the other messages of the check are not hints
         if (rows.Count == 0) rows.Add(new HintRow("ok", "检查都通过了", "", null));
         lastHints = rows;
         hintList.SetRows(rows);
     }
 
     /// <summary>Text from the engine with file paths taken out.</summary>
-    static string Plain(string s) => Regex.Replace(s, @"[A-Za-z]:[\\/][^\s，。；：）)]*", "（文件）");
+    static string Plain(string s) => Regex.Replace(s, @"[A-Za-z]:[\\/][^\s，。；：）)]*", "某个文件");
 
     /// <summary>A hint row's button (each wired to what already exists, each undoable).</summary>
     async Task RunHintAction(HintRow row)
@@ -216,7 +285,7 @@ public sealed partial class MainForm
                     }
                     break;
                 default:
-                    Status($"这个按钮还接不上：{row.ButtonText ?? name}");
+                    Status($"这一步没做成：{row.ButtonText ?? name}");
                     break;
             }
         }
@@ -234,7 +303,7 @@ public sealed partial class MainForm
     string? kitAsked;
     int kitEpoch;
     long kitWaitSince;
-    (PreviewKit Kit, PreviewKit.Tone Tone, double Turn, double Tilt, long Seq, HoloDocument Doc, int Index)? composeNext;
+    (PreviewKit Kit, PreviewKit.Tone Tone, double Turn, double Tilt, double Spin, long Seq, HoloDocument Doc, int Index)? composeNext;
     bool composing;
     long composeSeq, composeShown;
 
@@ -250,7 +319,8 @@ public sealed partial class MainForm
         plain.Remove("adjust");
         plain.Remove("brightness");
         tone = PyJson.Dumps(d.Data["adjust"], null) + "&" + PyJson.Dumps(o["adjust"], null) + "&" + PyJson.Dumps(o["brightness"], null);
-        return string.Join("|", PyJson.Dumps(plain, null), d.Data["calibration"]?.ToJsonString() ?? "null", d.Base, PreviewSize, kitEpoch);
+        return string.Join("|", PyJson.Dumps(plain, null), d.Data["calibration"]?.ToJsonString() ?? "null",
+                           PyJson.Dumps(d.Data["viewing"], null), d.Base, PreviewSize, kitEpoch);
     }
 
     /// <summary>The adjustments object k is shown with now: those being tried with a slider, else the project's.</summary>
@@ -288,6 +358,7 @@ public sealed partial class MainForm
             composeSeq++;
             composeNext = null;
             preview.Blank();
+            preview.OfferSpin(0, 0);
             previewFor = null;
             return;
         }
@@ -304,7 +375,8 @@ public sealed partial class MainForm
             kitOrder.Remove(key);
             kitOrder.AddFirst(key);
             preview.Waiting(false);
-            composeNext = (kit, ToneOf(d, k), preview.Turn, preview.Tilt, ++composeSeq, d, k);
+            preview.OfferSpin(kit.SpinMin, kit.SpinMax);         // parts looked at with the disc turned in its own plane
+            composeNext = (kit, ToneOf(d, k), preview.Turn, preview.Tilt, preview.Spin, ++composeSeq, d, k);
             if (!composing) _ = Compose();
             return;
         }
@@ -377,6 +449,7 @@ public sealed partial class MainForm
             kits.Remove(kitOrder.Last!.Value);
             kitOrder.RemoveLast();
         }
+        if (canvas.Selected == k && d == doc) RefreshBigSelected();     // 大图 needs the kit's numbers
     }
 
     readonly Dictionary<int, string> kitOfIndex = [];
@@ -441,7 +514,7 @@ public sealed partial class MainForm
             while (composeNext is { } job)
             {
                 composeNext = null;
-                var (left, right) = await Task.Run(() => job.Kit.Picture(job.Tone, job.Turn, job.Tilt));
+                var (left, right) = await Task.Run(() => job.Kit.Picture(job.Tone, job.Turn, job.Tilt, job.Spin));
                 if (IsDisposed || job.Doc != doc || canvas.Selected != job.Index || job.Seq < composeShown)
                 {
                     left.Dispose();

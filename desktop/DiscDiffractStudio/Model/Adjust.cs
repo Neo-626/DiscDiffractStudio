@@ -55,7 +55,7 @@ public sealed class AdjustLayer
     /// <summary>Luminance per colour band, -100 .. 100.</summary>
     public double[] HslLuminance { get; } = new double[8];
 
-    /// <summary>How automatic numbers came about ("auto" of the project file), kept as it was; adjusts nothing.</summary>
+    /// <summary>How automatic numbers came about ("auto" of the project file), kept unchanged; adjusts nothing.</summary>
     public JsonObject? Auto { get; set; }
 
     /// <summary>A basic value by its key in the project file (exposure, contrast, ..., saturation).</summary>
@@ -180,7 +180,7 @@ public sealed class AdjustLayer
 /// dvdgrating/adjust.py: picture adjustments like a photo editor's: exposure and colour, a tone curve, hue /
 /// saturation / lightness per colour. Two layers are applied one after the other: the project's (every object)
 /// first, then the object's own. Every tone step is a monotone look-up table, so light and dark never swap.
-/// <para>The numbers are those of the Python engine (numpy 2.5 / scipy 1.18 on this PC): the same formulas in the
+/// <para>The numbers are those of the Python engine (numpy 2.5 / scipy 1.18): the same formulas in the
 /// same order, the same C runtime functions (pow, cbrt, atan2, sin, cos), PCHIP as scipy computes it, and the sums
 /// of numpy's matrix products in the order its BLAS kernels use (see AdjustNum).</para>
 /// </summary>
@@ -275,11 +275,11 @@ public static class Adjust
                 {
                     int bi = Array.IndexOf(s_bands, band);
                     if (bi < 0 || d is not JsonObject dd)
-                        throw new AdjustError($"调色 hsl：不认识的颜色 {AdjustText.Repr(band)}（{string.Join("、", s_bands)}）");
+                        throw new AdjustError($"调色 hsl：不认识的颜色 {AdjustText.Repr(band)}，能用的是 {string.Join("、", s_bands)}");
                     foreach (var (kk, vv) in dd)
                     {
                         int ki = Array.IndexOf(s_hslKeys, kk);
-                        if (ki < 0) throw new AdjustError($"调色 hsl.{band}：不认识的 {AdjustText.Repr(kk)}（hue、saturation、luminance）");
+                        if (ki < 0) throw new AdjustError($"调色 hsl.{band}：不认识的 {AdjustText.Repr(kk)}，能用的是 hue、saturation、luminance");
                         double hx = AdjustText.Number($"hsl.{band}.{kk}", vv, -100.0, 100.0);
                         if (hx != 0) o.Hsl(ki)[bi] = hx;
                     }
@@ -335,7 +335,7 @@ public static class Adjust
     {
         if (curve is null) return new List<CurvePoint>(s_curves["linear"]);
         if (!s_curves.TryGetValue(curve, out var pts))
-            throw new AdjustError($"调色 curve：{AdjustText.Repr(curve)} 不是预设（{string.Join("、", s_curveNames)}）");
+            throw new AdjustError($"调色 curve：{AdjustText.Repr(curve)} 不是预设，预设有 {string.Join("、", s_curveNames)}");
         return new List<CurvePoint>(pts);
     }
 

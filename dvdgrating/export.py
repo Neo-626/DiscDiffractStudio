@@ -1,11 +1,13 @@
 """Write a disc out: the ISO, the layout files next to it and the preview pictures.
 
-Used by dvdgrating/project.py (a project file). Files written next to <name>.iso: <name>_layout.json, <name>_layout.md,
-<name>_cells.npz, <name>_design.png (what every view should show) and <name>_disc.png (where things are).
+Used by dvdgrating/project.py (a project file). Files written next to <name>.iso: <name>_layout.json, <name>_cells.npz,
+<name>_design.png (what every view should show) and <name>_disc.png (where things are); <name>_layout.md only when
+asked for (layout_md).
 """
 import hashlib
 import json
 import os
+import threading
 import time
 
 import numpy as np
@@ -26,13 +28,17 @@ def describe_calibration(preset, requested=""):
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
         with open(path, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest().upper()
-        return f"DiscImageStudio 工程文件 {path}（修改于 {stamp}，SHA-256 {digest[:16]}…）"
+        return f"DiscImageStudio 工程文件 {path}，修改于 {stamp}"
     user = load_dis_user_presets()
     names = [k for k, v in user.items() if v.id == preset.id and k != preset.id]
     if preset.id in user:
+        # when that calibration was made (its id says), not when DiscImageStudio last saved its presets file
+        made = [t for n, t, p in dis_calibrations() if p.id == preset.id]
+        if made:
+            return f"DiscImageStudio 里的标定“{names[0] if names else preset.id}”，{made[0]} 做的"
         path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "DiscImageStudio", "disc-presets.json")
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
-        return f"DiscImageStudio 用户预设“{names[0] if names else preset.id}”（id {preset.id}，预设文件修改于 {stamp}）"
+        return f"DiscImageStudio 用户预设“{names[0] if names else preset.id}”，修改于 {stamp}"
     return f"内置预设 {preset.id}"
 
 
@@ -40,6 +46,63 @@ def calibration_is_stale(preset):
     """True when DiscImageStudio's user presets hold a calibration different from this one."""
     newest = latest_dis_user_preset()
     return newest is not None and preset_to_meta(newest) != {**preset_to_meta(preset), "id": newest.id}
+
+
+def _numbers(preset):
+    m = preset_to_meta(preset)
+    m.pop("id", None)
+    return m
+
+
+def calibration_id(preset):
+    """A short fingerprint of the six numbers: the same for a project's calibration and for an image made with it."""
+    numbers = [float(preset.inner_mm), float(preset.outer_mm), int(preset.total_sectors), float(preset.pitch_linear),
+               float(preset.pitch_quadratic), float(preset.pitch_cubic)]
+    return hashlib.sha256(repr(numbers).encode()).hexdigest().upper()[:16]
+
+
+def dis_calibrations():
+    """[(name, "YYYY-MM-DD HH:MM", DiscPreset)] of the calibrations made in DiscImageStudio (its user presets with ids
+    like user-dvd-YYYYMMDD-HHMMSS-xxxx), oldest first."""
+    import json
+    import re
+    path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "DiscImageStudio", "disc-presets.json")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            entries = json.load(f).get("dvdPresets", [])
+    except (OSError, ValueError):
+        return []
+    user = load_dis_user_presets()
+    out = []
+    for p in entries:
+        m = re.fullmatch(r"user-dvd-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-\w+", str(p.get("id", "")))
+        if m and p["id"] in user:
+            y, mo, d, h, mi, _ = m.groups()
+            out.append((str(p.get("displayName") or p["id"]), f"{y}-{mo}-{d} {h}:{mi}", user[p["id"]]))
+    return sorted(out, key=lambda t: t[1])
+
+
+def calibration_notes(preset):
+    """What the six numbers of a calibration are, said plainly (a file's name need not match its numbers): which
+    calibration made in DiscImageStudio they are, and whether DiscImageStudio has a newer one that differs.
+    Returns (lines, stale)."""
+    cals = dis_calibrations()
+    if not cals:
+        return [], False
+    mine = _numbers(preset)
+    same = [(n, t) for n, t, p in cals if _numbers(p) == mine]
+    name, when, newest = cals[-1]
+    stale = _numbers(newest) != mine
+    lines = []
+    if same:
+        n, t = same[-1]
+        lines.append(f"  这组数就是 DiscImageStudio 里的“{n}”（{t}）")
+    else:
+        lines.append("  这组数和 DiscImageStudio 里做过的任何一次标定都不一样")
+    if stale:
+        lines.append(f"  注意：DiscImageStudio 里最新的标定是“{name}”（{when}），和这组数不一样。"
+                     f"要刻的盘如果是按“{name}”标定的那种，用这组数刻，画面会被旋转并斜切。")
+    return lines, stale
 
 
 def default_gains(carrier_bytes):
@@ -61,40 +124,103 @@ def file_sha256(path, chunk=1 << 24):
 
 def export_layout(out, pictures, notes, preset, spiral, calibration, stale, t0=None, *, disc=None,
                   background=OFF_BYTE, stop_after_pictures=False, dry_run=False, jobs=0, eye_distance=500.0,
-                  eye_sep=65.0, how_to_view=None, extra=None, progress=None, say=None, hash_iso=False):
+                  eye_sep=65.0, how_to_view=None, extra=None, progress=None, say=None, hash_iso=False, writing=None,
+                  log=None, views_cache=None, stage=None, layout_md=True, steps_before=None):
     """Lay the built pictures out, write the layout files and previews and, unless dry_run, the ISO.
 
+    layout_md: also write <name>_layout.md, the layout described for a developer.
     how_to_view: Markdown lines for the layout file's last part (default: the text for a two-view disc).
     extra: more entries for <name>_layout.json. progress(done_blocks, all_blocks): called while
-    the ISO is written (default: a line every 20 s). say(text): where the progress lines go (default: print).
+    the ISO is written (default: a line every 20 s). say(text): where the progress lines go (default: print): short
+    user-facing lines (the window shows the last two). log(text): the developer's lines (each picture's size,
+    cells and lit shares, the byte bridges, sectors, file names, the fingerprint; default: say), which the window
+    sends to the engine's log only.
     hash_iso: also work out the ISO's SHA-256 and put it into the layout file as "iso_sha256".
+    writing: the project's {"steer_po", "dark_bg"} (presets.writing_of; absent or off: not done). Pictures whose notes
+    say "c_write" (无横纹写法) are searched again; all of these are done after the image is written (dvdgrating.holo).
+    views_cache: a folder where 3D models' drawn views are kept, so that the next export with the same settings does
+    not draw them again (holo.post.rewrite; None: drawn every time).
+    stage(text, fraction): what the window shows while the image is made: the step at work ("第 2/3 步：图1：光栅拼接")
+    and how far it is, 0..1. steps_before: the names of the steps the caller has done before (each object prepared,
+    then "排版", which is the layout and its files here): the steps here are counted on from them.
     Returns the layout file's contents (a dict), with "layout_object" holding the DiscLayout itself and
     "layout_path" the path of <name>_layout.json."""
     t0 = time.time() if t0 is None else t0
     if say is None:
         def say(text):
             print(text, flush=True)
+    if log is None:
+        log = say
+    # 无横纹写法 needs a graphics card (dvdgrating.holo). Without one (a project must not fail on another computer) such
+    # a picture is written turn by turn and its note says so; a 3D model has no other way to be written
+    if not dry_run and isinstance(notes, dict) and any(isinstance(v, dict) and v.get("c_write") for v in notes.values()):
+        from . import gpu
+        if gpu.card() is None:
+            from .presets import ProjectError
+            for name, note in notes.items():
+                if not (isinstance(note, dict) and note.get("c_write")):
+                    continue
+                if note.get("model"):
+                    # gpu.check() says what is missing in words (gpu.why is CuPy's own English)
+                    said = (gpu.check().get("why") or "没找到能用的 NVIDIA 显卡。").rstrip("。")
+                    raise ProjectError(f"对象“{name}”是 3D 模型，生成 ISO 要用 NVIDIA 显卡，这台电脑用不了：{said}。")
+                note["c_write"] = False
+                note["c_write_skipped"] = gpu.why or "no CUDA graphics card"
+                note["source"] = note.get("source", "") + "；这台电脑用不了 NVIDIA 显卡，没用无横纹写法，按一圈写一帧来写，有横纹"
+                say(f"对象“{name}”：这台电脑用不了 NVIDIA 显卡，没用无横纹写法，按一圈写一帧来写，会有横纹。")
     layout = DiscLayout(pictures, background)
+    # the steps the window shows (the step at work and its progress; the lines said below go to the log only):
+    # the caller's (steps_before, the last of them the layout made here), then 写 ISO,
+    # the pictures written stripe-free, the whole disc
+    before = list(steps_before or [])
+    own = [] if dry_run else _own_steps(layout, notes, writing)
+    steps = before + own
+
+    def step(i, fraction):                                 # i: one of `own`
+        if stage is not None and steps:
+            k = len(before) + i
+            stage(f"第 {k + 1}/{len(steps)} 步：{steps[k]}" if len(steps) > 1 else steps[k], max(0.0, min(1.0, float(fraction))))
+
+    def arranging(fraction):                               # the layout's files: the last of `before`
+        if stage is not None and before:
+            stage(f"第 {len(before)}/{len(steps)} 步：{before[-1]}", max(0.0, min(1.0, float(fraction))))
+    arranging(0.1)
     used = layout.bytes_used()
     problems = [f"0x{a:02X} -> 0x{b:02X}: no clean bridge byte, the recorder decides how the new run starts"
                 for a, b, c in layout.bridges if c is None]
-    for a, b, c in layout.bridges:
-        say(f"switch 0x{a:02X} -> 0x{b:02X} " + ("has NO clean bridge (warning)" if c is None else f"goes through one 0x{c:02X}"))
+    for a, b, c in layout.bridges:                         # (the layout file's 字节切换 line keeps them too)
+        log(f"switch 0x{a:02X} -> 0x{b:02X} " + ("has NO clean bridge (warning)" if c is None else f"goes through one 0x{c:02X}"))
     total = last_sector(layout, spiral) if stop_after_pictures else preset.total_sectors // 16 * 16
     r_out = float(spiral.radius_at_lba(total))
     if layout.outer_radius() > preset.outer_mm - 0.5:        # allowed: what lies outside is not written
-        say(f"a picture reaches {layout.outer_radius():.2f} mm; the recordable area ends at {preset.outer_mm:.2f} mm, the rest of it is left out")
-    say(f"halftoned {len(pictures)} picture(s) in {time.time() - t0:.1f}s; {total} sectors "
+        log(f"a picture reaches {layout.outer_radius():.2f} mm; the recordable area ends at {preset.outer_mm:.2f} mm, the rest of it is left out")
+    log(f"halftoned {len(pictures)} picture(s) in {time.time() - t0:.1f}s; {total} sectors "
         f"({total * 2048 / 2**30:.2f} GiB), recorded out to {r_out:.2f} mm")
     for p in pictures:
-        say(f"  {p.name}: {p.size_mm[0]:g} x {p.size_mm[1]:g} mm at {p.center_mm}, {p.nx} x {p.ny} cells, "
+        log(f"  {p.name}: {p.size_mm[0]:g} x {p.size_mm[1]:g} mm at {p.center_mm}, {p.nx} x {p.ny} cells, "
             f"{p.interleave} interleave, lit " + ", ".join(f"{p.carrier_label(v)} {p.lit_share(v):.0%}" for v in range(p.n_views)))
+    if log is not say:
+        say(f"排好了 {len(pictures)} 幅图。")
+        wr = [w for w, on in (("管住纠错字节", (writing or {}).get("steer_po")), ("暗背景", (writing or {}).get("dark_bg"))) if on]
+        if wr and not dry_run:                             # said at the start
+            say("整张盘：" + "、".join(wr) + "，底稿写好后整盘再走一遍。")
 
     # ---- files ---------------------------------------------------------------
     out_dir = os.path.dirname(os.path.abspath(out))
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, os.path.splitext(os.path.basename(out))[0])
-    layout.save_cells(base + "_cells.npz")
+    # the cells' file is compressed on a thread of its own while the rest goes on (zlib lets go of the
+    # interpreter); waited for before the layout file
+    saving = {}
+
+    def save_cells():
+        try:
+            layout.save_cells(base + "_cells.npz")
+        except BaseException as e:                         # (raised again where it is waited for)
+            saving["error"] = e
+    saver = threading.Thread(target=save_cells, name="save_cells", daemon=True)
+    saver.start()
+    arranging(0.5)
     u_green = {f"0x{c:02X}": 0.55 / (carriers.line_spectrum([c])[0][0] * T_UM) for c in used}
     string_rows = []
     for g, (n, v, o, s) in zip(layout.groups, layout.string_views):
@@ -114,32 +240,175 @@ def export_layout(out, pictures, notes, preset, spiral, calibration, stale, t0=N
             "carriers": {f"0x{c:02X}": carriers.describe(c) for c in used}, "u_for_550nm": u_green,
             "string_carriers": string_rows, "dry_run": bool(dry_run),
             "switch_warnings": problems, "notes": notes, "layout": layout.to_json(),
-            "cells_sha256": hashlib.sha256(b"".join(p.levels.tobytes() for p in pictures)).hexdigest()}
+            "cells_sha256": _levels_sha256(pictures), "image_rules": IMAGE_RULES}
     if extra:
         meta.update(extra)
+    arranging(0.6)
     write_previews(base, layout, preset, r_out)
-    write_layout_md(base + "_layout.md", meta, layout, notes, how_to_view)
+    arranging(1.0)
+    if layout_md:
+        write_layout_md(base + "_layout.md", meta, layout, notes, how_to_view)
 
     if not dry_run:
+        # what the stripe-free pass will refuse (a picture reaching past the hub's line) is said before the image takes
+        # minutes to write
+        for item in _holo_plan(layout, notes):
+            from .holo.post import box_turned_back, hub_problem, quarter_of
+            pic = item["picture"]
+            if box_turned_back(pic.bounds(), quarter_of(pic))[2] <= 0:
+                why = hub_problem(pic.bounds(), pic.center_mm, preset.inner_mm, pic.name)
+                if why:
+                    from .presets import ProjectError
+                    raise ProjectError(why)
         t1 = time.time()
         last = [t1]
 
         def every_20s(done, n):
             if time.time() - last[0] > 20:
                 last[0] = time.time()
-                say(f"  {done / n:.0%} ({time.time() - t1:.0f}s)")
+                log(f"  {done / n:.0%} ({time.time() - t1:.0f}s)")
 
+        def writing_progress(done, n):
+            step(0, done / max(n, 1))
+            (progress or every_20s)(done, n)
+
+        step(0, 0.0)
+
+        for p in layout.pictures:                          # the lit shares kept for the files above are not needed now
+            p.__dict__.pop("_shares_kept", None)
+        from . import gpu
         jobs = resolve_jobs(jobs)
-        meta["stats"] = write_iso(out, layout, spiral, total, progress or every_20s, jobs)
-        say(f"wrote {out} ({os.path.getsize(out) / 2**30:.2f} GiB) in {time.time() - t1:.0f}s "
-            f"with {jobs} process{'es' if jobs > 1 else ''}")
+        # the graphics card whenever there is one and the layout's arrays fit on it; the processes only without it
+        card = None
+        cp = gpu.card()
+        if cp is not None and gpu.supported(layout) is None:
+            _release_models()
+            # only when its arrays and a batch fit into the card's free memory (what does not fit, Windows serves
+            # from the computer's memory, and the card crawls)
+            room = gpu.card_room(cp)
+            left = room - gpu.GpuLayout.resident_bytes(layout)
+            if left >= gpu.MIN_BATCH_BLOCKS * gpu.BYTES_PER_BLOCK:
+                card = gpu.GpuLayout(layout, spiral, cp)
+                card.batch_blocks = int(min(gpu.BATCH_BLOCKS, left // gpu.BYTES_PER_BLOCK))
+            else:
+                log(f"the graphics card has {room / 2**30:.1f} GB free, too little for the pictures' arrays: "
+                    f"the image is written with {jobs} processes")
+        if card is not None:
+            try:
+                with gpu.Budget(card.cp):
+                    meta["stats"] = write_iso(out, layout, spiral, total, writing_progress, jobs, gpu=card)
+            except Exception as e:
+                if not gpu.out_of_memory(e):
+                    raise
+                log(f"the graphics card ran out of memory writing the image ({e}); written again with {jobs} processes")
+                card = None
+                cp_ = gpu.card()
+                cp_.get_default_memory_pool().free_all_blocks()
+                cp_.get_default_pinned_memory_pool().free_all_blocks()
+        if card is None:
+            meta["stats"] = write_iso(out, layout, spiral, total, writing_progress, jobs, gpu=None)
+        how = "on the graphics card" if card is not None else f"with {jobs} process{'es' if jobs > 1 else ''}"
+        if card is not None:                               # its arrays freed (the stripe-free pass needs the room)
+            del card
+            cp_ = gpu.card()
+            cp_.get_default_memory_pool().free_all_blocks()
+            cp_.get_default_pinned_memory_pool().free_all_blocks()
+        else:
+            del card
+        log(f"wrote {out} ({os.path.getsize(out) / 2**30:.2f} GiB) in {time.time() - t1:.0f}s {how}")
+        holo = _holo_plan(layout, notes)
+        steer, dark = bool((writing or {}).get("steer_po")), bool((writing or {}).get("dark_bg"))
+        if log is not say:
+            # what is written now is a draft when pictures written stripe-free or the whole disc's writing follow
+            if holo or steer or dark:
+                say(f"底稿写好了，用了 {time.time() - t1:.0f} 秒。")
+            else:
+                say(f"ISO 写好了，用了 {time.time() - t1:.0f} 秒。")
+        if holo or steer or dark:                          # dvdgrating.holo: after the image is written
+            from .holo import post
+            side, c_po = {}, None
+            meta["holo"] = {"file": os.path.basename(base + post.SIDECAR), "pictures": []}
+            if holo:                                       # pictures written stripe-free: their frames again
+                _release_models()
+                step(1, 0.0)
+                meta["holo"]["pictures"], arrays, c_po = post.rewrite(out, layout, spiral, holo, total, say, po=steer, dark=dark,
+                                                                      views_cache=views_cache,
+                                                                      progress=lambda k, f: step(1 + k, f))
+                side.update(arrays)
+            if steer or dark:                              # the PO rows and the background, over the whole image
+                if c_po is None:
+                    c_po = (np.zeros(0, dtype=np.int64), np.zeros((0, 91), dtype=np.uint8))
+                step(len(own) - 1, 0.0)
+                meta["holo"]["writing"], arrays = post.finish(out, layout, spiral, total, c_po, steer, dark, say,
+                                                              progress=lambda f: step(len(own) - 1, f))
+                side.update(arrays)
+            np.savez_compressed(base + post.SIDECAR, **side)
         if hash_iso:
             meta["iso_sha256"] = file_sha256(out)
-            say(f"SHA-256 {meta['iso_sha256']}")
+            log(f"SHA-256 {meta['iso_sha256']}")
+    saver.join()
+    if saving.get("error") is not None:
+        raise saving["error"]
     with open(base + "_layout.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
-    say(f"wrote {base}_layout.json")
+    log(f"wrote {base}_layout.json")
     return {**meta, "layout_object": layout, "layout_path": base + "_layout.json"}
+
+
+def _release_models():
+    """The cut-out and depth models (onnxruntime, several GB of the graphics card while they are open) let go before
+    an export uses the card; they open again when next needed."""
+    import sys
+    pkg = __name__.rsplit(".", 1)[0]
+    for name, call in (("cutout", lambda m: m.release(force=True)), ("depth3d", lambda m: m.release())):
+        m = sys.modules.get(f"{pkg}.{name}")
+        if m is not None:
+            try:
+                call(m)
+            except Exception:                              # letting go is a courtesy, never a reason to fail
+                pass
+    import gc
+    gc.collect()
+
+
+def _holo_plan(layout, notes):
+    """holo.post.plan() for the pictures whose notes say "c_write" (none: [] without importing it)."""
+    if not isinstance(notes, dict) or not any(isinstance(v, dict) and v.get("c_write") for v in notes.values()):
+        return []
+    from .holo import post
+    return post.plan(layout.pictures, notes)
+
+
+def _own_steps(layout, notes, writing):
+    """The steps export_layout shows after the layout: 写 ISO, each picture written stripe-free (光栅拼接 / 二值全息 for a
+    3D model), the whole disc (管住纠错字节, 暗背景)."""
+    from .model3d.views import mosaic
+    steer_on, dark_on = bool((writing or {}).get("steer_po")), bool((writing or {}).get("dark_bg"))
+    steps = ["写 ISO"] + [f"{it['picture'].name}（" + ("光栅拼接" if it.get("model") and mosaic(it["model"]) else
+                                                       "二值全息" if it.get("model") else "无横纹写法") + "）"
+                          for it in _holo_plan(layout, notes)]
+    if steer_on or dark_on:
+        steps.append("整张盘（" + "、".join(w for w, on in (("管住纠错字节", steer_on), ("暗背景", dark_on)) if on) + "）")
+    return steps
+
+
+def _levels_sha256(pictures):
+    """SHA-256 of every picture's levels one after another (the same as hashing their bytes joined, without
+    joining them: with many views they are gigabytes)."""
+    h = hashlib.sha256()
+    for p in pictures:
+        h.update(memoryview(np.ascontiguousarray(p.levels)).cast("B"))
+    return h.hexdigest()
+
+
+# What the image of a project is made by: raised whenever the same project comes out as another image (an image made
+# by an older program is then not offered to be burned as it is: engine.cmd_iso_status). 13: the part
+# written for the disc turned 90 degrees (presets.turn90_cells); layout files from before have none. 14: that part
+# turned by as much as each cell needs (5-degree steps, up to 90) instead of 90 everywhere. 15: the way of turning
+# recommended by the picture's span about the hub (clockwise beyond 180 degrees) when not chosen.
+IMAGE_RULES = 15
+PREVIEW_VIEWS = 12                    # a picture with more views shows 8 of them, evenly spread, in _design.png
+PREVIEW_MOST_PX = 1600                # a picture's tile in _design.png is at most about this many pixels across
 
 
 def write_previews(base, layout, preset, r_out):
@@ -149,15 +418,27 @@ def write_previews(base, layout, preset, r_out):
     # One row per picture (pictures with more than four views wrap); overlay carriers follow their picture's views.
     rows = []
     for p in layout.pictures:
-        if p.interleave == "tracks":
-            shares = [p.area_shares()[v] / p.turn_share(v) for v in range(p.n_views)]
-        else:
-            shares = list(p.area_shares() * p.n_views)
+        shown = (range(p.n_views) if p.n_views <= PREVIEW_VIEWS
+                 else sorted({int(round(x)) for x in np.linspace(0, p.n_views - 1, 8)}))
+        # a large picture is shown on coarser cells (each the mean of f x f of its own, PREVIEW_MOST_PX across at most):
+        # the eye's 0.06 mm blur is then less than a pixel
+        f = max(1, int(np.ceil(max(p.nx, p.ny) / PREVIEW_MOST_PX)))
+
+        def tile(s):
+            s = np.asarray(s, dtype=np.float64)
+            if f > 1:
+                h, w = (s.shape[0] // f) * f, (s.shape[1] // f) * f
+                s = s[:h, :w].reshape(h // f, f, w // f, f).mean(axis=(1, 3))
+                s = gaussian_filter(s, 0.06 / (p.cell_mm * f)) if 0.06 / (p.cell_mm * f) >= 0.5 else s
+            else:
+                s = gaussian_filter(s, 0.06 / p.cell_mm)
+            return np.pad(linear_to_srgb(np.clip(s, 0, 1)), ((4, 4), (4, 4)), constant_values=0.25)
+        tiles = []
+        for v in shown:
+            tiles.append(tile(p.area_share(v) / p.turn_share(v) if p.interleave == "tracks" else p.area_share(v) * p.n_views))
         for o, ov in enumerate(p.overlays):
             scale = p.turn_share(ov.view) * ov.slot_share()
-            shares += [p.overlay_shares(o)[s] / scale[s] for s in range(len(ov.carriers))]
-        tiles = [np.pad(linear_to_srgb(np.clip(gaussian_filter(s.astype(np.float64), 0.06 / p.cell_mm), 0, 1)),
-                        ((4, 4), (4, 4)), constant_values=0.25) for s in shares]
+            tiles += [tile(p.overlay_shares(o)[s] / scale[s]) for s in range(len(ov.carriers))]
         per_row = len(tiles) if len(tiles) <= 5 else (3 if len(tiles) % 3 == 0 and len(tiles) % 4 else 4)
         for a in range(0, len(tiles), per_row):
             rows.append(np.concatenate(tiles[a:a + per_row], axis=1))
@@ -179,8 +460,17 @@ def write_previews(base, layout, preset, r_out):
     for p in layout.pictures:
         j, i, inside = p.cell_index(X, Y)
         inside &= (r >= preset.inner_mm) & (r <= r_out)             # a picture is written only where there is track
-        mean = np.mean([p.levels[v] / max(p.gains[v], 1e-9) for v in range(p.n_views)], axis=0)
-        g = (linear_to_srgb(np.clip(mean, 0, 1))[j[inside], i[inside]] * 215 + 40).astype(np.uint8)
+        # the mean of the views at the cells this picture shows only (the same numbers as the mean of the whole
+        # views taken there)
+        jj, ii = j[inside], i[inside]
+        if p.n_views <= PREVIEW_VIEWS:
+            mean = np.mean([p.levels[v][jj, ii] / max(p.gains[v], 1e-9) for v in range(p.n_views)], axis=0)
+        else:                                                    # without a copy of every view at once
+            mean = np.zeros(jj.shape)
+            for v in range(p.n_views):
+                mean += p.levels[v][jj, ii] / max(p.gains[v], 1e-9)
+            mean /= p.n_views
+        g = (linear_to_srgb(np.clip(mean, 0, 1)) * 215 + 40).astype(np.uint8)
         img[inside] = np.stack([g, g, g], axis=-1)
     Image.fromarray(img).save(base + "_disc.png")
 

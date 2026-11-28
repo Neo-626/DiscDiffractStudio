@@ -8,7 +8,7 @@ public static partial class StudioDialogs
     public const string HelpFileName = "使用说明.html";
     public const string HelpFileNameEn = "UserGuide.html";
 
-    /// <summary>帮助 → 使用说明: the help page in the user's browser, in the window's language. A 使用说明.html /
+    /// <summary>帮助 → 使用说明: the help page in the default browser, in the window's language. A 使用说明.html /
     /// UserGuide.html next to the program is used when there is one (the packaged program); otherwise the page is
     /// written into %APPDATA%\DiscDiffractStudio and opened.</summary>
     public static void Help(IStudioHost host)

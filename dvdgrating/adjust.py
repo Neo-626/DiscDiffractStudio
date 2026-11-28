@@ -20,7 +20,7 @@ An object without adjustments never comes here: its bytes are the same as withou
 """
 import numpy as np
 
-from .multiview import linear_to_srgb, srgb_to_linear
+from .multiview import linear_to_srgb, srgb_to_linear, xp_of
 
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 TONE_KEYS = ("contrast", "highlights", "shadows", "whites", "blacks")
@@ -75,11 +75,11 @@ def normalise(adj):
             bands = {}
             for band, d in v.items():
                 if band not in BANDS or not isinstance(d, dict):
-                    raise AdjustError(f"调色 hsl：不认识的颜色 {band!r}（{'、'.join(BANDS)}）")
+                    raise AdjustError(f"调色 hsl：不认识的颜色 {band!r}，能用的是 {'、'.join(BANDS)}")
                 vals = {}
                 for kk, vv in d.items():
                     if kk not in HSL_KEYS:
-                        raise AdjustError(f"调色 hsl.{band}：不认识的 {kk!r}（hue、saturation、luminance）")
+                        raise AdjustError(f"调色 hsl.{band}：不认识的 {kk!r}，能用的是 hue、saturation、luminance")
                     x = _number(f"hsl.{band}.{kk}", vv, -100.0, 100.0)
                     if x:
                         vals[kk] = x
@@ -105,7 +105,7 @@ def curve_points(curve):
         return CURVES["linear"]
     if isinstance(curve, str):
         if curve not in CURVES:
-            raise AdjustError(f"调色 curve：{curve!r} 不是预设（{'、'.join(CURVES)}）")
+            raise AdjustError(f"调色 curve：{curve!r} 不是预设，预设有 {'、'.join(CURVES)}")
         return CURVES[curve]
     try:
         pts = sorted((float(x), float(y)) for x, y in curve)
@@ -154,25 +154,31 @@ def tone_lut(adj, n=1025):
     return np.clip(np.maximum.accumulate(np.clip(g, 0.0, 1.0)), 0.0, 1.0)
 
 
-def _curve(points):
-    from scipy.interpolate import PchipInterpolator
-    p = np.array(points, dtype=np.float64)
+def _curve(points, xp=np):
+    if xp is np:
+        from scipy.interpolate import PchipInterpolator
+    else:                                                  # (the same curve on the graphics card)
+        from cupyx.scipy.interpolate import PchipInterpolator
+    p = xp.asarray(np.array(points, dtype=np.float64))
     return PchipInterpolator(p[:, 0], p[:, 1])
 
 
 # ---------------------------------------------------------------- OKLab
 def lin_to_oklab(lin):
-    M1 = np.array([[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.6806995451, 0.1073969566],
-                   [0.0883024619, 0.2817188376, 0.6299787005]])
-    M2 = np.array([[0.2104542553, 0.7936177850, -0.0040720468], [1.9779984951, -2.4285922050, 0.4505937099],
-                   [0.0259040371, 0.7827717662, -0.8086757660]])
-    return np.cbrt(lin @ M1.T) @ M2.T
+    xp = xp_of(lin)
+    M1 = xp.asarray(np.array([[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.6806995451, 0.1073969566],
+                              [0.0883024619, 0.2817188376, 0.6299787005]]))
+    M2 = xp.asarray(np.array([[0.2104542553, 0.7936177850, -0.0040720468], [1.9779984951, -2.4285922050, 0.4505937099],
+                              [0.0259040371, 0.7827717662, -0.8086757660]]))
+    return xp.cbrt(lin @ M1.T) @ M2.T
 
 
 def oklab_to_lin(lab):
-    M2i = np.array([[1.0, 0.3963377774, 0.2158037573], [1.0, -0.1055613458, -0.0638541728], [1.0, -0.0894841775, -1.2914855480]])
-    M1i = np.array([[4.0767416621, -3.3077115913, 0.2309699292], [-1.2684380046, 2.6097574011, -0.3413193965],
-                    [-0.0041960863, -0.7034186147, 1.7076147010]])
+    xp = xp_of(lab)
+    M2i = xp.asarray(np.array([[1.0, 0.3963377774, 0.2158037573], [1.0, -0.1055613458, -0.0638541728],
+                               [1.0, -0.0894841775, -1.2914855480]]))
+    M1i = xp.asarray(np.array([[4.0767416621, -3.3077115913, 0.2309699292], [-1.2684380046, 2.6097574011, -0.3413193965],
+                               [-0.0041960863, -0.7034186147, 1.7076147010]]))
     return ((lab @ M2i.T) ** 3) @ M1i.T
 
 
@@ -187,83 +193,88 @@ BAND_HUE = _band_centres()                # OKLCh hue of each band's colour, in 
 
 def band_weights(h):
     """(..., 8) share of each band at OKLCh hue h (degrees): a triangle between neighbouring centres, summing to 1."""
-    order = np.argsort(BAND_HUE)
-    cs = BAND_HUE[order]
+    xp = xp_of(h)
+    order_np = np.argsort(BAND_HUE)
+    cs = BAND_HUE[order_np]
     n = len(cs)
-    ext = np.r_[cs, cs[0] + 360.0]
-    p = np.asarray(h, dtype=np.float64) % 360.0
-    p = np.where(p < cs[0], p + 360.0, p)                  # every hue between two neighbouring centres
-    i = np.clip(np.searchsorted(ext, p, side="right") - 1, 0, n - 1)
+    ext = xp.asarray(np.r_[cs, cs[0] + 360.0])
+    order = xp.asarray(order_np)
+    p = xp.asarray(h, dtype=xp.float64) % 360.0
+    p = xp.where(p < cs[0], p + 360.0, p)                  # every hue between two neighbouring centres
+    i = xp.clip(xp.searchsorted(ext, p, side="right") - 1, 0, n - 1)
     t = (p - ext[i]) / (ext[i + 1] - ext[i])
-    w = np.zeros(p.shape + (n,))
-    np.put_along_axis(w, order[i][..., None], (1 - t)[..., None], axis=-1)
-    w2 = np.zeros_like(w)
-    np.put_along_axis(w2, order[(i + 1) % n][..., None], t[..., None], axis=-1)
+    w = xp.zeros(p.shape + (n,))
+    xp.put_along_axis(w, order[i][..., None], (1 - t)[..., None], axis=-1)
+    w2 = xp.zeros_like(w)
+    xp.put_along_axis(w2, order[(i + 1) % n][..., None], t[..., None], axis=-1)
     return w + w2
 
 
 # ---------------------------------------------------------------- applying
 def apply_one(srgb, adj):
-    """One layer on sRGB values 0..1 (..., 3). Returns sRGB 0..1."""
+    """One layer on sRGB values 0..1 (..., 3), numpy or cupy (the same steps on the graphics card). Returns sRGB 0..1."""
+    xp = xp_of(srgb)
+    luma = xp.asarray(LUMA)
     lin = srgb_to_linear(srgb)
     t, ti = adj.get("temperature", 0.0) / 100, adj.get("tint", 0.0) / 100
     if t or ti:
         wb = np.array([2 ** (0.35 * t), 2 ** (-0.25 * ti), 2 ** (-0.35 * t)])
-        lin = lin * (wb / (wb @ LUMA))                     # white keeps its luminance
+        lin = lin * xp.asarray(wb / (wb @ LUMA))           # white keeps its luminance
     ev = adj.get("exposure", 0.0)
     if ev:
         lin = lin * 2.0 ** ev
     if any(adj.get(k) for k in TONE_KEYS):
-        y = np.clip(lin @ LUMA, 0.0, None)
-        x = np.clip(y, 0.0, 1.0) ** (1 / GAMMA)
+        y = xp.clip(lin @ luma, 0.0, None)
+        x = xp.clip(y, 0.0, 1.0) ** (1 / GAMMA)
         lut = tone_lut(adj)
-        y2 = np.interp(x, np.linspace(0, 1, len(lut)), lut) ** GAMMA
-        k = np.where(y > 1e-6, y2 / np.maximum(y, 1e-6), 0.0)
-        lin = np.where((y > 1e-6)[..., None], lin * k[..., None], y2[..., None])
-    lin = np.clip(lin, 0.0, 1.0)
+        y2 = xp.interp(x, xp.asarray(np.linspace(0, 1, len(lut))), xp.asarray(lut)) ** GAMMA
+        k = xp.where(y > 1e-6, y2 / xp.maximum(y, 1e-6), 0.0)
+        lin = xp.where((y > 1e-6)[..., None], lin * k[..., None], y2[..., None])
+    lin = xp.clip(lin, 0.0, 1.0)
     if "curve" in adj:
-        f = _curve(curve_points(adj["curve"]))
-        lin = srgb_to_linear(np.clip(f(linear_to_srgb(lin)), 0.0, 1.0))
+        f = _curve(curve_points(adj["curve"]), xp)
+        lin = srgb_to_linear(xp.clip(f(linear_to_srgb(lin)), 0.0, 1.0))
     vib, sat, hsl = adj.get("vibrance", 0.0) / 100, adj.get("saturation", 0.0) / 100, adj.get("hsl")
     if vib or sat or hsl:
         # hue and chroma are changed in OKLCh; then every pixel gets its luminance back, times what the colour
         # bands' luminance sliders ask: so saturation and hue never change the grey a grey preset writes
-        y0 = lin @ LUMA
+        y0 = lin @ luma
         lab = lin_to_oklab(lin)
         L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
-        C = np.hypot(a, b)
-        h = np.degrees(np.arctan2(b, a))
-        factor = np.ones_like(C)
+        C = xp.hypot(a, b)
+        h = xp.degrees(xp.arctan2(b, a))
+        factor = xp.ones_like(C)
         y_target = y0
         if hsl:
             w = band_weights(h)
-            gate = np.clip(C / CHROMA_GATE, 0.0, 1.0)
-            vals = {k: np.array([hsl.get(band, {}).get(k, 0.0) / 100 for band in BANDS]) for k in HSL_KEYS}
+            gate = xp.clip(C / CHROMA_GATE, 0.0, 1.0)
+            vals = {k: xp.asarray(np.array([hsl.get(band, {}).get(k, 0.0) / 100 for band in BANDS])) for k in HSL_KEYS}
             h = h + gate * (w @ vals["hue"]) * HUE_TURN_DEG
             factor = factor * (1 + gate * (w @ vals["saturation"]))
             y_target = y0 * (1 + 0.5 * gate * (w @ vals["luminance"])) ** GAMMA
         if sat:
             factor = factor * (1 + sat)
         if vib:
-            factor = factor * (1 + vib * (1 - np.clip(C / 0.25, 0, 1)))
-        C = C * np.clip(factor, 0.0, None)
-        r = np.radians(h)
-        lin = np.clip(oklab_to_lin(np.stack([L, C * np.cos(r), C * np.sin(r)], axis=-1)), 0.0, 1.0)
-        y1 = lin @ LUMA
-        k = np.where(y1 > 1e-9, y_target / np.maximum(y1, 1e-9), 1.0)
+            factor = factor * (1 + vib * (1 - xp.clip(C / 0.25, 0, 1)))
+        C = C * xp.clip(factor, 0.0, None)
+        r = xp.radians(h)
+        lin = xp.clip(oklab_to_lin(xp.stack([L, C * xp.cos(r), C * xp.sin(r)], axis=-1)), 0.0, 1.0)
+        y1 = lin @ luma
+        k = xp.where(y1 > 1e-9, y_target / xp.maximum(y1, 1e-9), 1.0)
         lin = lin * k[..., None]
         # out of gamut (a channel above 1): toward the grey of the same luminance, as far as needed. Luminance is
         # linear in the channels, so this keeps it exactly; what gives is a little of the saturation
-        yt = np.clip(y_target, 0.0, 1.0)[..., None]
+        yt = xp.clip(y_target, 0.0, 1.0)[..., None]
         top = lin.max(axis=-1, keepdims=True)
-        t = np.where(top > 1.0, (1.0 - yt) / np.maximum(top - yt, 1e-9), 1.0)
-        lin = np.clip(yt + np.clip(t, 0.0, 1.0) * (lin - yt), 0.0, 1.0)
+        t = xp.where(top > 1.0, (1.0 - yt) / xp.maximum(top - yt, 1e-9), 1.0)
+        lin = xp.clip(yt + xp.clip(t, 0.0, 1.0) * (lin - yt), 0.0, 1.0)
     return linear_to_srgb(lin)
 
 
 def apply(srgb, layers):
-    """Every layer of `layers` (as chain() gives them) in turn on sRGB 0..1 (..., 3)."""
-    out = np.asarray(srgb, dtype=np.float64)
+    """Every layer of `layers` (as chain() gives them) in turn on sRGB 0..1 (..., 3), numpy or cupy."""
+    xp = xp_of(srgb)
+    out = xp.asarray(srgb, dtype=xp.float64)
     for adj in layers:
         out = apply_one(out, adj)
     return out
@@ -272,9 +283,8 @@ def apply(srgb, layers):
 # ---------------------------------------------------------------- automatic brightening
 AUTO_TARGET = 0.33        # the subject's mean lit share per view the automatic brightening aims at: the cells lit at
                           # all (health.DARK_LEVEL), so a figure on black is brightened as a figure (a share of the
-                          # whole picture is dragged down by a black background). On a burned disc, heads that looked
-                          # bright are about 0.38, an orbit that looked much darker about 0.16. A little below the
-                          # heads: every step up flattens dark material more
+                          # whole picture is dragged down by a black background). Kept moderate: every step up
+                          # flattens dark material more
 DARK_LEVEL = 0.02
 AUTO_TOP = 0.92           # the brightest 0.5 % of the picture is brought no higher than this (highlights kept)
 AUTO_MAX_EV = 3.0

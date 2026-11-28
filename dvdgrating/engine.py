@@ -32,6 +32,7 @@ once, even while a long one runs):
   calibration     server.Editor.calibration(): {"lines", "inner_mm", "outer_mm", "stale", "id", "setting"} or {"error"}
   set_calibration choice -> {"project", "calibration"}
   set_project_adjust  adjust -> {"project"}: the adjustments of every picture (server.Editor.set_project_adjust)
+  set_project_writing writing -> {"project"}: 管住纠错字节 / 暗背景 of the whole disc (server.Editor.set_project_writing)
   auto_adjust     index -> {"project", "notice"}: the automatic brightening (server.Editor.auto_adjust)
   auto_span       index -> {"project", "notice"}: 缩小 / 放宽取帧范围 (server.Editor.auto_span; takes the frames again)
   turn_picture    index, by (90 clockwise, -90, 180) or to (0, 90, 180, 270: the 画面方向 box) -> {"project", "turn"}:
@@ -40,6 +41,8 @@ once, even while a long one runs):
   export_start    path, out, calibration_id, overwrite, check ("quick" | "full" | "none") -> export_status: the
                   project file as the window saved it is exported by project.export, unchanged (server.Editor)
   export_status   {"state", "phase", "progress", "log", "sha256", "verdict", "iso", ...}
+  iso_status      iso -> {"exists", "matches", "sha256", "why"}: was that image made from the project as it is now
+                  (its layout file holds the project it was made from)
   burn_check      iso; burn_start iso, confirmed; burn_status; burn_verify iso, log_dir: server.Editor's (burn.py)
 
 BACKGROUND commands carry a "key" too (e.g. "preview:3"; default: the command and the index). Two worker threads
@@ -51,6 +54,8 @@ answered as stale when done. A stale answer is {"ok": true, "stale": true, "resu
 window drops it. Every background answer carries "rev", "key", "stale" and "ms" (also inside its result).
 
   issues          {"issues": project.validate, "levels": {"index": "error" | "experimental"}, "errors": n}
+  po_rows         px -> {"png" (base64 RGBA of the disc, -extent_mm .. extent_mm), "extent_mm", "stats", "hint"}: where
+                  管住纠错字节 puts its solved rows for the pictures where they are now (holo/overlay.py; a few seconds)
   fit             presets.fit_report + "facing" (presets.facing_report), and
                   "view_note": how the object is looked at, in plain words
   health          the material health check (health.check); {"available": false,
@@ -78,6 +83,7 @@ import base64
 import collections
 import copy
 import importlib
+import io
 import itertools
 import json
 import math
@@ -130,7 +136,7 @@ def _sheet(req):
 def _index(req, sheet):
     index = req.get("index")
     if isinstance(index, bool) or not isinstance(index, int):
-        raise server.ApiError("要说明是哪个对象（从 0 数起的序号）。")
+        raise server.ApiError("要说明是哪个对象：从 0 数起的序号。")
     if not 0 <= index < len(sheet.project.objects):
         raise server.ApiError("没有这个对象。")
     return index
@@ -139,7 +145,7 @@ def _index(req, sheet):
 def _with_folder(sheet):
     """Commands that take frames out of a video or render a model write them next to the project file."""
     if not sheet.project.path:
-        raise server.ApiError("工程还没有文件名：先保存工程（从视频、动图取出的帧要放在工程文件夹里）。")
+        raise server.ApiError("工程还没有文件名，先保存工程：从视频、动图取出的帧要放在工程文件夹里。")
 
 
 def _b64png(array_or_image):
@@ -237,6 +243,17 @@ def set_up():
     strings.save_cache = _locked(strings.save_cache, lock)
     viewing.random_data_psd = _locked(viewing.random_data_psd, threading.Lock())
     importer.probe = _probe
+    # whether the NVIDIA card can be used is looked at a few seconds after the start, on a thread of its own (CuPy
+    # takes a second or two to start): the window's check as 无横纹写法 is ticked or a 3D model placed then answers at once
+    if os.environ.get("DDSTUDIO_GPU", "1") != "0":
+        def look():
+            time.sleep(3.0)
+            try:
+                from . import gpu
+                gpu.check()
+            except Exception:                              # it says why itself when it is asked
+                pass
+        threading.Thread(target=look, name="gpu-check", daemon=True).start()
 
 
 def _builds():
@@ -268,9 +285,9 @@ def cmd_update_object(req):
     sheet = _sheet(req)
     index, changes = req.get("index"), req.get("changes")
     if isinstance(index, bool) or not isinstance(index, int):
-        raise server.ApiError("要说明改哪个对象（从 0 数起的序号）。")
+        raise server.ApiError("要说明改哪个对象：从 0 数起的序号。")
     if not isinstance(changes, dict):
-        raise server.ApiError("要说明改什么（一个 JSON 对象）。")
+        raise server.ApiError("要说明改什么：一个 JSON 对象。")
     auto = isinstance(changes.get("converge"), str) and changes["converge"].startswith("auto")
     if not sheet.project.path and (auto or any(k in changes for k in server.REIMPORT_KEYS + ("period_range",))):
         _with_folder(sheet)                                 # the frames are taken again: next to the project file
@@ -300,12 +317,12 @@ def converge_note(obj):
         return None
     words = REGION_WORDS.get(a.get("region") or "top", "")
     if a.get("too_far"):
-        return (f"自动会聚（{words}）：这一块在第一帧和最后一帧之间移动太大，量不出来，现在没有平移。"
+        return (f"自动会聚“{words}”：这一块在第一帧和最后一帧之间移动太大，量不出来，现在没有平移。"
                 "可以把取帧范围缩小，或者选“每帧固定平移”自己填。")
     travel = float(a.get("travel_mm") or 0.0)
     if abs(travel) < 1e-9:
-        return f"自动会聚（{words}）：量出来各帧在这一块已经对齐，不用平移。"
-    return f"自动会聚（{words}）：这一块从第一帧到最后一帧移动了 {abs(travel):.2f} mm，已经平均分到各帧反向平移。"
+        return f"自动会聚“{words}”：量出来各帧在这一块已经对齐，不用平移。"
+    return f"自动会聚“{words}”：这一块从第一帧到最后一帧移动了 {abs(travel):.2f} mm，已经平均分到各帧反向平移。"
 
 
 def _frame_entry(sheet, k, name):
@@ -365,6 +382,8 @@ def _material(source):
             raise server.ApiError("这个文件夹里没有图片。") from None
         if "imageio-ffmpeg" in text:
             raise server.ApiError("读视频要用 imageio-ffmpeg，这个程序里没有。") from None
+        if one.lower().endswith(importer.MODEL_EXT):       # a 3D model: what is wrong with it, in words
+            raise server.ApiError(text) from None
         raise server.ApiError(f"{os.path.basename(one)} 不是这个程序能读的图片、动图、视频或数组。") from None
     except OSError as e:
         raise server.ApiError(f"读不了 {os.path.basename(one)}：{e.strerror or e}") from None
@@ -394,6 +413,10 @@ def _thumb(m, frame, height, turn):
     if key in _thumbs:
         _thumbs.move_to_end(key)
         return _thumbs[key]
+    if m["kind"] == "model":                               # the middle camera's view of the default arc (graphics card)
+        from .model3d import views
+        _thumbs[key] = _b64png(views.thumbnail(m["source"], height))
+        return _thumbs[key]
     w, h = m["size"]
     if turn in (90, 270):
         w, h = h, w
@@ -413,7 +436,7 @@ def cmd_thumbs(req):
     wanted = req.get("frames")
     wanted = [0] if wanted in (None, []) else wanted
     if not isinstance(wanted, list) or not all(isinstance(f, int) and not isinstance(f, bool) for f in wanted):
-        raise server.ApiError("frames 要是一组帧号（整数）。")
+        raise server.ApiError("frames 要是一组整数帧号。")
     height = max(16, min(int(req.get("height") or 96), 600))
     turn = int(req.get("turn") or 0) % 360
     if turn not in importer.TURNS:
@@ -435,7 +458,7 @@ def cmd_add_object(req):
     sheet = _sheet(req)
     spec = req.get("spec")
     if not isinstance(spec, dict):
-        raise server.ApiError("要说明放什么（一个 JSON 对象 spec）。")
+        raise server.ApiError("要说明放什么：一个 JSON 对象 spec。")
     spec = dict(spec)
     brighten = spec.pop("auto_brighten", True) is not False
     spec.pop("no_auto_adjust", None)                         # brightened afterwards, below
@@ -447,7 +470,8 @@ def cmd_add_object(req):
     sheet.add_object({**spec, "no_auto_adjust": True})
     index = len(sheet.project.objects) - 1
     notice = own_colour_notice(sheet, index)
-    if brighten and spec.get("preset") != "chart":
+    # (not a 3D model: picture adjustments do nothing to it and its 调色 is hidden)
+    if brighten and spec.get("preset") not in ("chart", "model") and not isinstance(spec.get("model"), dict):
         fine, _ = _builds()
         snap = pj.Project(json.loads(json.dumps(sheet.project.data)), sheet.project.path)
         try:
@@ -457,7 +481,7 @@ def cmd_add_object(req):
             new = None
         if new is not None:
             sheet.update_object(index, {"adjust": new})
-            notice = (notice or "") + "自动拉亮了这幅图（调色里的曝光和阴影）。"
+            notice = (notice or "") + "自动拉亮了这幅图，改的是调色里的曝光和阴影。"
     return {"project": sheet.project.data, "index": index, "notice": notice}
 
 
@@ -498,7 +522,7 @@ def cmd_arrow_for(req):
         old_c = req.get("old_centre")
         old_c = None if old_c is None else (float(old_c[0]), float(old_c[1]))
     except (TypeError, ValueError, IndexError, KeyError):
-        raise server.ApiError("arrow_for 要给出 centre（[x, y] 毫米），可以带 old_arrow（度）。") from None
+        raise server.ApiError("arrow_for 要给出 centre，单位毫米，可以带 old_arrow，单位度。") from None
     preset = req.get("preset")
     if preset not in presets.PRESETS:
         raise server.ApiError(f"不认识的效果：{preset!r}。")
@@ -506,7 +530,10 @@ def cmd_arrow_for(req):
     kind = presets.view_kind(c, arrow)
     name = presets.arrow_name(c, arrow)
     changed = _off(arrow, old) > 0.05
-    note = presets.view_note(preset, c, arrow)
+    # "laid": 1 / -1 for a 3D model whose arc lays it along the track with its head on the picture's right / left
+    # (model3d.arc.head_side; the window works it out from the arc)
+    laid = req.get("laid")
+    note = presets.view_note(preset, c, arrow, laid=laid if laid in (1, -1) and not isinstance(laid, bool) else 0)
     size = req.get("size")
     if size is not None:
         try:
@@ -516,7 +543,7 @@ def cmd_arrow_for(req):
             outside = 1.0 - fit["inside_share"]
             if outside >= 0.01:
                 note += (f" Placed like this, about {100 * outside:.0f}% falls outside the recordable area." if lang.english()
-                         else f"这样放约 {100 * outside:.0f}% 落在能刻的范围外。")
+                         else f"这样放约 {100 * outside:.0f}% 落在可刻录范围外。")
         except (TypeError, ValueError, IndexError, ProjectError):
             pass
     need = presets.needed_view(preset)
@@ -525,15 +552,34 @@ def cmd_arrow_for(req):
         why = f"{presets.EFFECT_WORDS[preset]}要{presets.VIEW_WORDS[need]}着看"
         turn = (arrow - presets.ARROW_UPRIGHT) % 360.0
         how = "正放" if _off(turn, 0.0) < 0.05 else (name or f"箭头 {arrow:.1f}°")
-        status = f"{why}：观看方向改成了{how}" + (f"（看的时候先把盘{presets.turn_words(turn)}）" if _off(turn, 0.0) >= 0.05 else "") + "。"
+        # how to turn the disc for it is in the effect's view note, shown at the same time
+        status = f"{why}：观看方向改成了{how}。"
         if lang.english():                                  # written whole in English (Geometry.ArrowStatus says the same)
             view_en = "turning the disc left and right" if need == "turn" else "tilting the disc up and down"
             how_en = ("upright" if _off(turn, 0.0) < 0.05 else
                       presets.ARROW_NAMES_EN.get(name, name) if name else f"arrow {arrow:.1f}°")
             why = f"{lang.t(presets.EFFECT_WORDS[preset])} is viewed by {view_en}"
-            status = (f"{why}: the viewing direction is now {how_en}"
-                      + (f" (when viewing, first turn the disc {presets.turn_words_en(turn)})" if _off(turn, 0.0) >= 0.05 else "") + ".")
+            status = f"{why}: the viewing direction is now {how_en}."
     return {"arrow": arrow, "kind": kind, "name": name, "changed": changed, "note": note, "why": why, "status": status}
+
+
+def _turned_ahead(project, index):
+    """The frames of the part looked at with the disc turned in its own plane (turned.py, one set per slide direction)
+    of a 人物浮动 or a photograph made 立体 that has such a part, made now: the preview and the checks the window asks
+    for right after a turn would each
+    wait for them. Anything in the way: they are made when first needed."""
+    from . import turned
+    try:
+        res = project.resolved(index)
+        spins = presets.frame_spins_likely(res)            # (the slide directions its turned part will want)
+        if not spins:
+            return
+        specs = presets._frames_of(res, "animation")
+        if turned.kind_of(specs) is not None:
+            for deg in spins:
+                turned.frames_for(specs, res, deg)
+    except (ProjectError, OSError, ValueError, KeyError, TypeError):
+        pass
 
 
 def cmd_turn_picture(req):
@@ -555,7 +601,7 @@ def cmd_turn_picture(req):
     else:
         by = req.get("by", 90)
         if by not in (90, -90, 180, 270):
-            raise server.ApiError("画面只能转 90°（顺时针）、-90°（逆时针）或 180°。")
+            raise server.ApiError("画面只能顺时针转 90°、逆时针转 90° 或转 180°。")
         by %= 360
     _with_folder(sheet)
     try:
@@ -574,6 +620,7 @@ def cmd_turn_picture(req):
         crop = {90: (1 - b, l, 1 - t, r), 270: (t, 1 - r, b, 1 - l), 180: (1 - r, 1 - b, 1 - l, 1 - t)}[by]
         changes["crop"] = [round(min(max(v, 0.0), 1.0), 5) for v in crop]
     sheet.update_object(index, changes)
+    _turned_ahead(sheet.project, index)
     out = {"project": sheet.project.data, "turn": changes["turn"]}
     if _too_far(sheet.project.objects[index]):                 # the convergence could not be measured on the turned frames
         out["notice"] = converge_note(sheet.project.objects[index])
@@ -593,7 +640,7 @@ def cmd_read_discproj(req):
     from . import geometry
     path = str(req.get("path") or "")
     if not path.lower().endswith(".discproj") or not os.path.isfile(path):
-        raise server.ApiError("要选一个 DiscImageStudio 工程文件（.discproj）。")
+        raise server.ApiError("要选一个 DiscImageStudio 的 .discproj 工程文件。")
     try:
         p = geometry.load_discproj(path)
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -603,8 +650,12 @@ def cmd_read_discproj(req):
     cal = {"inner_mm": p.inner_mm, "outer_mm": p.outer_mm, "total_sectors": p.total_sectors, "pitch_linear": p.pitch_linear,
            "pitch_quadratic": p.pitch_quadratic, "pitch_cubic": p.pitch_cubic,
            "source": f"{os.path.basename(path)}, {stamp}, SHA-256 {digest[:16]}"}
+    # calibration_notes: which DiscImageStudio calibration the numbers are; stale: DiscImageStudio's newest differs
+    from .export import calibration_notes
+    notes, stale = calibration_notes(p)
     return {"calibration": cal, "file": os.path.basename(path), "modified": stamp,
-            "lines": pj.calibration_lines(p, f"DiscImageStudio 工程文件 {os.path.basename(path)}", False)}
+            "lines": pj.calibration_lines(p, f"DiscImageStudio 工程文件 {os.path.basename(path)}", stale),
+            "notes": [n.strip() for n in notes], "stale": bool(stale)}
 
 
 def cmd_set_calibration(req):
@@ -622,6 +673,28 @@ def cmd_set_project_adjust(req):
     return {"project": sheet.project.data}
 
 
+def cmd_set_project_viewing(req):
+    """The project's 转向反转 and 设计灯距 (server.Editor.set_project_viewing)."""
+    sheet = _sheet(req)
+    sheet.set_project_viewing(req.get("viewing"))
+    return {"project": sheet.project.data}
+
+
+def cmd_set_project_writing(req):
+    """The project's 管住纠错字节 and 暗背景 (server.Editor.set_project_writing)."""
+    sheet = _sheet(req)
+    sheet.set_project_writing(req.get("writing"))
+    return {"project": sheet.project.data}
+
+
+def cmd_po_rows(req):
+    """Where 管住纠错字节 would put its solved rows for the pictures where they are now (holo.overlay): an RGBA
+    picture of the disc for the window to lay over it, and what it found ("stats", "hint")."""
+    from .holo import overlay
+    sheet = _sheet(req)
+    return overlay.picture(sheet.project, int(req.get("px", 600)))
+
+
 def cmd_auto_adjust(req):
     """The 自动拉亮 button: server.Editor.auto_adjust (the object built once here, kept for its previews)."""
     from .studio import model
@@ -635,7 +708,7 @@ def cmd_auto_adjust(req):
     except (ProjectError, OSError, ValueError, KeyError) as e:
         raise server.ApiError(f"算不出自动拉亮：{e}") from None
     sheet.update_object(index, {"adjust": new})
-    return {"project": sheet.project.data, "notice": "自动拉亮了这幅图（调色里的曝光和阴影）。"}
+    return {"project": sheet.project.data, "notice": "自动拉亮了这幅图，改的是调色里的曝光和阴影。"}
 
 
 def cmd_auto_span(req):
@@ -649,7 +722,7 @@ def cmd_auto_span(req):
     src = sheet.project.objects[index].get("source") or {}
     target = re.search(r"目标每对远近错开 ([\d.]+) mm", r.get("notice") or "")
     notice = (f"重新取了帧：现在取素材第 {src.get('first')} 到 {src.get('last')} 帧"
-              + (f"，让相邻两帧远近错开约 {target.group(1)} 毫米" if target else "") + "。可以撤销。")
+              + (f"，让相邻两帧远近错开约 {target.group(1)} mm" if target else "") + "。可以撤销。")
     return {"project": sheet.project.data, "notice": notice}
 
 
@@ -702,11 +775,11 @@ def _the_desk():
 def cmd_export_start(req):
     path = req.get("path")
     if not isinstance(path, str) or not path:
-        raise server.ApiError("先保存工程：导出的是存好的工程文件。")
+        raise server.ApiError("先保存工程：生成 ISO 用的是存好的工程文件。")
     desk = _the_desk()
     with desk.lock:
         if desk.export_state.get("state") == "running":
-            raise server.ApiError("正在导出，等它结束。")
+            raise server.ApiError("正在生成 ISO，等它结束。")
         try:
             desk.project = pj.load(path)
         except OSError as e:
@@ -715,7 +788,7 @@ def cmd_export_start(req):
             raise server.ApiError(f"工程文件读不了：{e}") from None
         check = req.get("check") or "quick"
         if check not in ("quick", "full", "none"):
-            raise server.ApiError("导出后的核对只有“抽块”（quick）、“整盘”（full）和“不核对”（none）。")
+            raise server.ApiError("生成 ISO 后的核对只有抽块 quick、整盘 full 和不核对 none 三种。")
         out = req.get("out") or desk.state_default_iso()
         return desk.start_export(out, req.get("calibration_id"), bool(req.get("overwrite")), check,
                                  bool(req.get("dry_run")), int(req.get("jobs") or 0))
@@ -725,8 +798,84 @@ def cmd_export_status(req):
     return _the_desk().export_status()
 
 
+_material_sha = {}                    # (path, size, mtime) -> SHA-256: a video is read once, not at every look
+
+
+def _materials_changed(materials, base):
+    """The name of the first material whose file is not the one an image was made from (its layout file lists them
+    with their SHA-256), or None. A layout file without the list says nothing here."""
+    for m in materials or []:
+        if not isinstance(m, dict) or not m.get("file") or not m.get("sha256"):
+            continue
+        path = m["file"] if os.path.isabs(m["file"]) else os.path.join(base, m["file"])
+        try:
+            st = os.stat(path)
+        except OSError:
+            return os.path.basename(m["file"])
+        key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+        if key not in _material_sha:
+            try:
+                _material_sha[key] = pj.file_sha256(path)
+            except OSError:
+                return os.path.basename(m["file"])
+        if _material_sha[key].upper() != str(m["sha256"]).upper():
+            return os.path.basename(m["file"])
+    return None
+
+
+def cmd_iso_status(req):
+    """iso -> whether that image was made from the project as the window has it now: its layout file (written last by an
+    export, next to the image) holds the project it was made from. {"exists", "matches", "sha256" (the layout's), "why"}."""
+    iso = os.path.abspath(str(req.get("iso") or ""))
+    out = {"iso": iso, "exists": os.path.isfile(iso), "matches": False, "sha256": None, "why": ""}
+    if not out["exists"]:
+        out["why"] = "还没有这个 ISO。"
+        return out
+    layout = os.path.splitext(iso)[0] + "_layout.json"
+    if not os.path.isfile(layout):
+        out["why"] = "ISO 旁边没有它的布局文件，不知道它是按什么做的。"
+        return out
+    if os.path.getmtime(layout) + 5 < os.path.getmtime(iso):
+        out["why"] = "ISO 比它的布局文件新：上一次生成没有做完。"
+        return out
+    try:
+        with open(layout, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError) as e:
+        out["why"] = f"读不了它的布局文件：{e}"
+        return out
+    made = (meta.get("project") or {}).get("data")
+    sheet = _sheet(req)
+    now = json.loads(json.dumps(sheet.project.data))
+    out["sha256"] = meta.get("iso_sha256")
+    # the calibration too: a project on "auto" or on a .discproj file keeps its data when DiscImageStudio's newest
+    # calibration or that file changes, so the image's numbers are compared with the project's
+    from .export import _numbers
+    from .geometry import preset_from_meta
+    try:
+        same_cal = _numbers(preset_from_meta(meta)) == _numbers(pj.calibration(sheet.project)[0])
+    except (KeyError, TypeError, ValueError, OSError, ProjectError):
+        same_cal = False
+    from .export import IMAGE_RULES
+    if made != now:
+        out["why"] = "这个 ISO 是按改动之前的工程生成的。"
+    elif meta.get("image_rules") != IMAGE_RULES:
+        # made by an older program, which wrote the same project differently (export.IMAGE_RULES)
+        out["why"] = "这个 ISO 是旧版程序生成的，这一版的写法不一样，要重新生成。"
+    elif not same_cal:
+        out["why"] = "这个 ISO 是用另一份标定生成的。"
+    elif (changed := _materials_changed(meta.get("materials"), sheet.project.base)) is not None:
+        # a picture or video replaced under the same name: the project is the same, the image is not
+        out["why"] = f"这个 ISO 生成以后，素材 {changed} 换过了。"
+    elif os.path.getsize(iso) != int(meta.get("total_sectors", -1)) * 2048:
+        out["why"] = "ISO 的大小和它的布局文件对不上。"
+    else:
+        out["matches"] = True
+    return out
+
+
 def cmd_burn_check(req):
-    return _the_desk().burn_check(req.get("iso"))
+    return _the_desk().burn_check(req.get("iso"), req.get("other_calibration") is True)
 
 
 def cmd_burn_start(req):
@@ -764,7 +913,7 @@ def _fit(sheet, index):
     res = sheet.project.resolved(index)
     place = Place(res)
     arrow = (presets.ARROW_UPRIGHT + place.turn_deg) % 360.0
-    r["view_note"] = presets.view_note(res.get("preset"), place.centre, arrow)
+    r["view_note"] = presets.view_note(res.get("preset"), place.centre, arrow, laid=presets.model_laid(res))
     r["arrow_name"] = presets.arrow_name(place.centre, arrow, 3.0)       # within the arrow's snap
     return r
 
@@ -829,9 +978,10 @@ def cmd_preview(req):
     index = _index(req, sheet)
     quality = req.get("quality", "fine")
     if quality not in QUALITIES:
-        raise server.ApiError("预览的质量只有 quick（粗）和 fine（细）。")
+        raise server.ApiError("预览的质量只有 quick 和 fine 两种。")
     try:
         turn, tilt = float(req.get("turn") or 0.0), float(req.get("tilt") or 0.0)
+        spin = float(req.get("spin") or 0.0)               # the disc turned in its own plane first
         size = max(32, min(int(req.get("size") or PREVIEW_SIZE), 1024))
     except (TypeError, ValueError):
         raise server.ApiError("预览的角度和大小要是数字。") from None
@@ -851,7 +1001,7 @@ def cmd_preview(req):
         pic, note, cache = quick.get(sheet.project, index, cell_mm=model.QUICK_CELL_MM)
     else:
         pic, note, cache = fine.get(sheet.project, index)
-    v = pj.preview(sheet.project, index, turn, tilt, size, built=(pic, note), cache=cache, white=white)
+    v = pj.preview(sheet.project, index, turn, tilt, size, built=(pic, note), cache=cache, white=white, spin=spin)
     return {"left": _b64png(v["left"]), "right": _b64png(v["right"]), "quality": quality, "white": float(v["white"]),
             "own_white": float(v["own_white"]), "size": [int(v["left"].shape[1]), int(v["left"].shape[0])],
             "cell_mm": float(pic.cell_mm)}
@@ -933,6 +1083,7 @@ def cmd_frame_strip(req):
 # back to its pictures (a tint, "source" sampling, cells or tone interleave) gets its shares as built instead
 # ("tone": false): the window then asks again whenever the adjustments change.
 KIT_VERSION = 1
+KIT_MOST_VIEWS = 32                                        # views a kit carries at most (more frames: evenly chosen ones)
 _kit_lock = threading.Lock()                               # one object is followed at a time
 _kit_trace = threading.local()
 _kits = collections.OrderedDict()
@@ -941,7 +1092,7 @@ _kit_plain = set()                                         # keys (without adjus
 _tables = {}
 _tables_lock = threading.Lock()
 TONE_KEYS = ("adjust", "adjust_all", "brightness")
-_FOLLOWED = ("cells_of", "linear_rgb_cells", "channel_of", "shift_on_cells")
+_FOLLOWED = ("cells_of", "linear_rgb_cells", "channel_of", "shift_on_cells", "merged_cells", "taken_by_place")
 
 
 def _noted(name, fn):
@@ -956,9 +1107,9 @@ def _noted(name, fn):
 
 
 class _Followed:
-    """While it is open, what THIS thread asks of frames.cells_of, linear_rgb_cells, channel_of and shift_on_cells
-    is noted (arguments and results); every other thread gets the plain functions' answers, unchanged. The plain
-    functions are back on the module when it closes."""
+    """While it is open, what THIS thread asks of the functions of frames named in _FOLLOWED (cells_of, linear_rgb_cells,
+    channel_of, shift_on_cells, merged_cells, taken_by_place) is noted (arguments and results); every other thread gets
+    the plain functions' answers, unchanged. The plain functions are back on the module when it closes."""
 
     def __enter__(self):
         _kit_lock.acquire()
@@ -966,9 +1117,11 @@ class _Followed:
         for n, fn in self.plain.items():
             setattr(frames, n, _noted(n, fn))
         _kit_trace.log = self.log = []
+        frames._local.followed = True                     # (presets._on_card: these calls stay on this path)
         return self
 
     def __exit__(self, *exc):
+        frames._local.followed = False
         _kit_trace.log = None
         for n, fn in self.plain.items():
             setattr(frames, n, fn)
@@ -1008,6 +1161,12 @@ def _follow(log, pic, where, place):
         elif name == "linear_rgb_cells":
             b = _bound(frames.linear_rgb_cells, args, kw)
             cells[id(out)] = (b["spec"], b["nx"], b["ny"], b["crop"])
+        elif name == "merged_cells":                       # (the cells written for the disc turned 90 degrees)
+            b = _bound(frames.merged_cells, args, kw)
+            own, other = cells.get(id(b["own"])), cells.get(id(b["other"]))
+            if own is None or other is None:
+                return None
+            cells[id(out)] = ("merged", own, other, b["where"])
     per_view = []
     for v in views_in:
         hit = channel_of.get(id(v))
@@ -1020,14 +1179,36 @@ def _follow(log, pic, where, place):
             return None
         per_view.append((src, ch))
     plain = {}
-    for (spec, nx, ny, crop), _ in per_view:
+
+    def plain_rgb(src):
+        """The picture's linear RGB before any adjustment, read once per picture."""
+        if src[0] == "merged":
+            return frames.merged_cells(plain_rgb(src[1]), plain_rgb(src[2]), src[3])
+        spec, nx, ny, crop = src
         k = (json.dumps(spec, sort_keys=True, default=repr), nx, ny, repr(crop))
         if k not in plain:
-            plain[k] = (frames.linear_rgb_cells(spec, nx, ny, crop, None), k)
-    rgb_of = [plain[(json.dumps(s[0], sort_keys=True, default=repr), s[1], s[2], repr(s[3]))][0] for s, _ in per_view]
+            plain[k] = frames.linear_rgb_cells(spec, nx, ny, crop, None)
+        return plain[k]
+    rgb_of = [plain_rgb(s) for s, _ in per_view]
+    # frames chosen by position (presets.frames_by_place, on the shifted views before they are turned): a view's cell
+    # that takes another frame there takes that frame's picture whole, and the share it gets of it (0: dark) goes to
+    # how much of the cell is the picture's, so that the window adjusts the picture first and then shares it out, as
+    # the export does
+    steps = [st for e in log if e[0] == "taken_by_place" for st in _bound(frames.taken_by_place, e[1], e[2])["steps"]]
+    whole_frames = [(v, cy, cx, k, 1.0) for v, cy, cx, k, _ in steps]
+
+    def placed(out, steps):
+        if not steps:
+            return out
+        out = [np.array(o, dtype=np.float64) for o in out]
+        frames.taken_by_place(out, steps)
+        return out
 
     def carried(images):
         out, _ = frames.shift_on_cells(images, a["shifts_mm"], a["cell_mm"], a["mask_edges"])
+        return turned(placed(out, whole_frames))
+
+    def turned(out):
         if where.free:
             out = presets._freely_turned({"views": out, "carriers": ()}, [], place, where)[0]["views"]
         elif where.quarter:
@@ -1045,10 +1226,14 @@ def _follow(log, pic, where, place):
 
     planes = [carried([np.ascontiguousarray(rgb[..., m]) for rgb in rgb_of]) for m in range(3)]
     whole = carried([np.ones(rgb.shape[:2]) for rgb in rgb_of])
+    shares = turned(placed([np.ones(rgb.shape[:2]) for rgb in rgb_of], steps)) if steps else None
     made = []
     for s, (_, ch) in enumerate(per_view):
         rgb = np.stack([planes[m][s] for m in range(3)], axis=-1)
-        made.append((rgb, whole[s], ch, frames.channel_of(rgb, ch)))
+        if shares is None:
+            made.append((rgb, whole[s], ch, frames.channel_of(rgb, ch)))
+        else:
+            made.append((rgb, whole[s] * shares[s], ch, frames.channel_of(rgb, ch) * shares[s]))
     out = []
     for v in range(pic.n_views):                           # a picture may be shown by two views (单张图, left and right)
         for s in ([v] if v < len(made) else []) + [s for s in range(len(made)) if s != v]:
@@ -1088,23 +1273,31 @@ def _kit_cell(res, size):
     return max(own, round(min(max(w / size, 0.10), 0.40), 2))
 
 
-def _make_kit(res, name, size, toned):
+def _make_kit(res, name, size, toned, own_cell=None):
     """The kit of one object (resolved, on the kit's cells). toned: built with its adjustments and brightness, the
-    shares as built (the window cannot change them)."""
-    from .multiview import CELL_DITHER, TURN_LEVELS, DiscLayout, linear_to_srgb
+    shares as built (the window cannot change them). own_cell: the object's own cell (mm), whose rectangle the kit
+    looks at, as the engine's previews of the object do (default: the kit's cells' rectangle)."""
+    from .multiview import CELL_DITHER, TURN_LEVELS, DiscLayout, linear_to_srgb, with_partners
     if toned:
         pic, note = presets.build_object(res, name)
         followed = None
     else:
-        with _Followed() as f:
-            pic, note = presets.build_object(res, name)
+        # an object with a figure layer is two pictures on one place: each is followed back on its own
         where = Place(res)
-        followed = _follow(f.log, pic, where, where.as_drawn())
-        if followed is None:
+        built, followed = [], []
+        for o, n, keep in presets.layer_objects(res, name):
+            if built:                                      # the figure layer: its background's turned cells
+                o = presets.with_turn90_of(o, built[0][0])
+            with _Followed() as f:
+                built.append(presets.build_object(o, n, keep=keep))
+            followed.append(_follow(f.log, built[-1][0], where, where.as_drawn()))
+        if any(x is None for x in followed):
             return None
+        pic, note = built[0] if len(built) == 1 else presets.joined(res, built)
     strings.save_cache()
-    d = note["design"]
-    layout = DiscLayout([pic])
+    d = pj.preview_design(note)
+    pics = with_partners([pic])                            # the picture, then its figure layer when it has one
+    layout = DiscLayout(pics)
     tables, (u_max, n) = _response_tables(layout.carriers_used())
     k = int(d.get("quarter_turns", 0))
     if "aim_mm" in d:
@@ -1113,7 +1306,8 @@ def _make_kit(res, name, size, toned):
         x, y = pic.center_mm
         for _ in range(k):
             x, y = y, -x
-    pose = viewing.facing_pose((x, y), d["u_cyclopean"], d["eye_distance_mm"], lamp_side=d["lamp_side"])
+    pose = viewing.facing_pose((x, y), d["u_cyclopean"], d["eye_distance_mm"], lamp_side=d["lamp_side"],
+                               lamp_distance=float(d.get("lamp_distance_mm", 1000.0)))
     x0, x1, y0, y1 = pic.bounds()
     free = "turn_deg" in d
     if free:                                               # as project.preview: a grid turned with the picture
@@ -1131,9 +1325,24 @@ def _make_kit(res, name, size, toned):
     else:
         step = (x1 - x0) / size
         nx, ny = int(round((x1 - x0) / step)), int(round((y1 - y0) / step))
+        rim = None
+        if own_cell:
+            # as many rows as the engine's previews of the object (on its own cells) have: the kit's coarser cells round
+            # its size off (a picture 97.3 mm high is 243 cells of 0.4 mm, 97.2 mm) and the kit came out a row short
+            w, h = (int(round(s / own_cell)) * own_cell for s in Place(res).size)
+            if abs(w - pic.size_mm[0]) <= pic.cell_mm and abs(h - pic.size_mm[1]) <= pic.cell_mm:
+                ny = int(round(h / (w / size)))
+                cx, cy = pic.center_mm
+                rim = (cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2)
         X, Y = np.meshgrid(x0 + (np.arange(nx) + 0.5) * step, y1 - (np.arange(ny) + 0.5) * step)
         grid = {"kind": "box", "x0": float(x0), "y1": float(y1)}
     j, i, inside = pic.cell_index(X, Y)
+    if not free and rim is not None:                       # what lies in the object but past the kit's cells: the
+        a0, a1, b0, b1 = rim                               # outermost of them
+        more = (X >= a0) & (X < a1) & (Y > b0) & (Y <= b1)
+        inside = inside | (more if pic.mask is None else more & pic.mask[j, i])
+    for q in pics[1:]:                                     # the same rectangle and cells; the other cells of it
+        inside = inside | q.cell_index(X, Y)[2]
 
     def stretch_of(c):
         s = c.stretch() if hasattr(c, "strings") else None
@@ -1143,22 +1352,35 @@ def _make_kit(res, name, size, toned):
         return str(viewing.carrier_key(c))
 
     views, extra = [], []
+
+    def some(q):
+        """The views the kit carries and what each stands for: all of them, or KIT_MOST_VIEWS evenly chosen ones of a
+        picture of many frames, each counting for the frames around it (neighbouring frames of such a picture are
+        all but the same, and the eye sees dozens of them at once)."""
+        n = q.n_views
+        if n <= KIT_MOST_VIEWS:
+            return [(v, 1.0) for v in range(n)]
+        pick = sorted({int(round(x)) for x in np.linspace(0, n - 1, KIT_MOST_VIEWS)})
+        return [(v, n / len(pick)) for v in pick]
     if followed is not None:
-        for v in range(pic.n_views):
-            rgb, whole, ch = followed[v]
-            srgb = np.clip(linear_to_srgb(rgb[j, i]) * 255.0 + 0.5, 0, 255)
-            views.append({"table": key_of(pic.carriers[v]), "factor": float(pic._count[v] / pic.cycle_turns), "gain": float(pic.gains[v]),
-                          "channel": ch, "rgb": _b64(srgb, np.uint8), "valid": _b64(np.clip(whole[j, i] * 255.0 + 0.5, 0, 255), np.uint8),
-                          "stretch": stretch_of(pic.carriers[v])})
+        for q, fol in zip(pics, followed):
+            for v, weight in some(q):
+                rgb, whole, ch = fol[v]
+                srgb = np.clip(linear_to_srgb(rgb[j, i]) * 255.0 + 0.5, 0, 255)
+                views.append({"table": key_of(q.carriers[v]), "factor": float(q._count[v] / q.cycle_turns * weight), "gain": float(q.gains[v]),
+                              "channel": ch, "rgb": _b64(srgb, np.uint8), "valid": _b64(np.clip(whole[j, i] * 255.0 + 0.5, 0, 255), np.uint8),
+                              "stretch": stretch_of(q.carriers[v])})
     else:
-        shares = pic.area_shares()
-        for v in range(pic.n_views):
-            views.append({"table": key_of(pic.carriers[v]), "share": _b64(shares[v][j, i], np.float32), "stretch": stretch_of(pic.carriers[v])})
-        for o, ov in enumerate(getattr(pic, "overlays", None) or []):
-            sh = pic.overlay_shares(o)
-            for s, c in enumerate(ov.carriers):
-                extra.append({"table": key_of(c), "share": _b64(sh[s][j, i], np.float32), "stretch": stretch_of(c)})
-    return {"version": KIT_VERSION, "tone": followed is not None, "w": int(nx), "h": int(ny), "step": float(step),
+        for q in pics:
+            for v, weight in some(q):
+                share = q.area_share(v) if hasattr(q, "area_share") else q.area_shares()[v]
+                (views if q is pic else extra).append({"table": key_of(q.carriers[v]), "share": _b64(share[j, i] * weight, np.float32),
+                                                       "stretch": stretch_of(q.carriers[v])})
+            for o, ov in enumerate(getattr(q, "overlays", None) or []):
+                sh = q.overlay_shares(o)
+                for s, c in enumerate(ov.carriers):
+                    extra.append({"table": key_of(c), "share": _b64(sh[s][j, i], np.float32), "stretch": stretch_of(c)})
+    out = {"version": KIT_VERSION, "tone": followed is not None, "w": int(nx), "h": int(ny), "step": float(step),
             "blur_px": float(0.06 / step) if step < 0.12 else 0.0, "grid": {**grid, "step": float(step)},
             "pose": {"left": [float(v) for v in pose.eye_left], "right": [float(v) for v in pose.eye_right],
                      "lamp": [float(v) for v in pose.lamp], "plane_deg": float(d["turn_deg"]) if free else None, "quarter": k},
@@ -1166,6 +1388,17 @@ def _make_kit(res, name, size, toned):
             "off_layout": str(viewing.carrier_key(layout.off_byte)), "off_picture": str(viewing.carrier_key(pic.off_byte)),
             "inside": _b64(inside, np.uint8), "dither": _b64(CELL_DITHER[j % 4, i % 4], np.float32), "levels": int(TURN_LEVELS),
             "views": views, "extra": extra, "cell_mm": float(pic.cell_mm)}
+    if d.get("turn90_share"):                              # part of it is looked at with the disc turned in its plane
+        out["turn90"] = float(d["turn90_share"])
+        out["spin_max"] = float(d.get("spin_max_deg", presets.TURN90_DEG))   # how far at most, clockwise and
+        out["spin_min"] = float(d.get("spin_min_deg", 0.0))                  # counter-clockwise (the window's slider)
+        try:                                               # the window's 大图 group: which way, which recommended, why
+            info = presets.spin_info(res)
+        except (ProjectError, ValueError):
+            info = None
+        if info:
+            out["spin_group"] = info
+    return out
 
 
 def cmd_preview_kit(req):
@@ -1184,6 +1417,7 @@ def cmd_preview_kit(req):
     for s in presets.material_specs(res):
         p = frames.spec_path(s)
         stamps.append((p, os.path.getmtime(p) if os.path.exists(p) else 0))
+    own_cell = float(res.get("cell_mm", presets.CELL))
     res["cell_mm"] = _kit_cell(res, size)
     toned_res = {k: v for k, v in res.items() if k != "source"}
     plain_res = {k: v for k, v in toned_res.items() if k not in TONE_KEYS}
@@ -1211,7 +1445,7 @@ def cmd_preview_kit(req):
         hit = kept(plain_key)
         if hit is not None:
             return hit
-        kit = _make_kit(dict(plain_res), name, size, toned=False)
+        kit = _make_kit(dict(plain_res), name, size, toned=False, own_cell=own_cell)
         if kit is not None:
             return keep(plain_key, kit)
         with _kits_lock:
@@ -1219,18 +1453,335 @@ def cmd_preview_kit(req):
     hit = kept(toned_key)
     if hit is not None:
         return hit
-    return keep(toned_key, _make_kit(res, name, size, toned=True))
+    return keep(toned_key, _make_kit(res, name, size, toned=True, own_cell=own_cell))
+
+
+# ---------------------------------------------------------------- a figure cut out by painting (cutout.py)
+def _cutout_ready():
+    from . import cutout
+    ok, why = cutout.available()
+    if not ok:
+        raise server.ApiError(why)
+    return cutout
+
+
+def cmd_cutout_warm(req):
+    """Opens the cut-out models now (a thread of its own), so that the first picture does not wait for it."""
+    from . import cutout
+    ok, why = cutout.available()
+    if ok:
+        cutout.warm()
+    return {"available": ok, "why": why}
+
+
+def cmd_cutout_open(req):
+    """A picture to paint a figure on: {"source", "turn", "flip_vertical"}. Both models start looking at it on a
+    thread of their own; the answer comes at once with the picture as the strokes will be painted on it (JPEG) and
+    the token cutout_cut asks with."""
+    from PIL import Image
+    cutout = _cutout_ready()
+    m = _material(_source(req))
+    turn = int(req.get("turn") or 0) % 360
+    if turn not in importer.TURNS:
+        raise server.ApiError("画面方向只能转 0、90、180 或 270 度。")
+    try:
+        rgb = cutout.picture(m["source"], turn, bool(req.get("flip_vertical")))
+    except (ProjectError, OSError, ValueError) as e:
+        raise server.ApiError(f"读不了这张图：{e}") from None
+    a = cutout.analysis(rgb)
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG", quality=93, subsampling=0)
+    return {"token": a.key, "w": int(rgb.shape[1]), "h": int(rgb.shape[0]), "jpg": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "ready": a.ready.is_set() and not a.error, "depth_mm": cutout.DEFAULT_DEPTH_MM, "depth_range_mm": list(cutout.DEPTH_RANGE_MM)}
+
+
+def cmd_cutout_cut(req):
+    """The figure for these strokes: {"token", "strokes": [{"kind": "yes" | "no", "r", "pts": [[x, y], ...]}]}.
+    {"ready": false} while the models still look at the picture; else the mask (one byte a pixel, 255 = figure,
+    rows top to bottom, zlib-compressed, base64) and the figure's share of the picture."""
+    import zlib
+    cutout = _cutout_ready()
+    a = cutout.analysis_by_key(req.get("token"))
+    if a is None:
+        raise server.ApiError("这幅图的抠图已经不在了：重新点“涂抹选人物…”。")
+    try:
+        strokes = cutout.check_strokes(req.get("strokes") or [])
+        if a.ready.is_set() and a.error:
+            raise server.ApiError(a.error)
+        t0 = time.perf_counter()
+        cut = a.selection.cut(strokes)
+    except ProjectError as e:
+        raise server.ApiError(str(e)) from None
+    if cut is None:
+        return {"ready": False}
+    mask = np.round(cut * 255.0).astype(np.uint8)
+    return {"ready": True, "w": int(mask.shape[1]), "h": int(mask.shape[0]),
+            "mask_z": base64.b64encode(zlib.compress(mask.tobytes(), 1)).decode("ascii"),
+            "share": float((mask > 127).mean()), "cut_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "device": cutout._device, "look_s": a.seconds}
+
+
+def models_scratch():
+    """The folder for the 3D models' files the window reads at once (DDMESH1, their pictures): next to the program
+    when it is packaged (not the system drive), else the system's temporary folder; "DDSTUDIO_TEMP" names another.
+    Files older than a day are cleared out of it."""
+    import tempfile
+    base = os.environ.get("DDSTUDIO_TEMP")
+    if not base and getattr(sys, "frozen", False):        # the packaged program: <program>\temp
+        base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))), "temp")
+    folder = None
+    for root in ([base] if base else []) + [tempfile.gettempdir()]:
+        try:
+            f = os.path.join(root, "DiscDiffractStudio_models")
+            os.makedirs(f, exist_ok=True)
+            probe = os.path.join(f, f".w{os.getpid()}")
+            with open(probe, "w"):
+                pass
+            os.remove(probe)
+            folder = f
+            break
+        except OSError:
+            continue
+    if folder is None:
+        raise server.ApiError("没有能写临时文件的文件夹。")
+    old = time.time() - 86400
+    try:
+        for name in os.listdir(folder):
+            p = os.path.join(folder, name)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < old:
+                    os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return folder
+
+
+def cmd_model_open(req):
+    """A 3D model for the window's arc dialog: {"source", "frame" (None: as stored)} -> the model's info (parts,
+    animations, default arc, warnings) and "mesh": a DDMESH1 file the window draws.
+    The file goes into the engine's temporary folder; the window reads it at once."""
+    from .model3d import scene
+    src = _source(req)
+    if not isinstance(src, str):
+        raise server.ApiError("模型要是一个文件。")
+    frame = req.get("frame")
+    if frame is not None and (isinstance(frame, bool) or not isinstance(frame, int) or frame < 0):
+        raise server.ApiError("帧号要是不小于 0 的整数。")
+    try:
+        m = scene.open_model(src, frame)
+    except scene.ModelError as e:
+        raise server.ApiError(str(e)) from None
+    folder = models_scratch()
+    mesh = os.path.join(folder, f"model_{os.getpid()}_{abs(hash((src, frame))) % 10**8}.ddmesh")
+    t0 = time.perf_counter()
+    m.write_mesh(mesh)
+    out = m.info()
+    out.update(mesh=mesh, source=src, write_s=round(time.perf_counter() - t0, 3))
+    return out
+
+
+def cmd_model_drawings(req):
+    """选画法: a placed 3D model's middle view as it would be written, realistic and in every drawing (model3d.toon),
+    for the size and crop it has now: {"index"} -> {"w", "h" (cells), "cell_mm", "size_mm", "current": its drawing or
+    None, "pictures": [{"tone", "line", "file"}, ...] (the first, with tone None, the realistic one)}. The files are
+    grey PNGs (sRGB) in the engine's temporary folder, one pixel a cell of the disc; asked again for the same picture
+    they are there already."""
+    import hashlib
+    import tempfile
+    from PIL import Image
+    from .model3d import arc as arcs, scene, toon, views
+    from .model3d.onto_disc import eye_span_deg, mapping_of
+    ok, why = views.available()
+    if not ok:
+        raise server.ApiError(why)
+    t0 = time.perf_counter()
+    sheet = _sheet(req)
+    obj = sheet.project.resolved(_index(req, sheet))
+    if not isinstance(obj.get("model"), dict):
+        raise server.ApiError("这个对象不是 3D 模型。")
+    try:
+        nm = presets._model_note(obj, presets.Place(obj))
+        model = scene.open_model(nm["path"], nm.get("frame"))
+        eye_mm = float(obj.get("eye_distance_mm") or presets.EYE_DISTANCE_MM)
+        lamp_mm = float(presets.viewing_of(obj)["lamp_mm"])
+        band = presets.model_band(obj)
+    except (ProjectError, scene.ModelError) as e:
+        raise server.ApiError(str(e)) from None
+    mp, dbox = mapping_of(nm)
+    st = os.stat(nm["path"])
+    what = (nm["path"], st.st_size, st.st_mtime_ns, nm["arc"], nm.get("frame"), nm.get("hidden"), nm.get("exposure_ev"),
+            nm["framing"], nm["window_px"], nm["own_size_mm"], eye_mm, lamp_mm, views.RENDER_VERSION, views.TOON_VERSION)
+    if band != "default":
+        what += (band,)
+    if nm.get("lighting"):                                 # only when the object has lighting of its own
+        what += (("lighting", repr(sorted(nm["lighting"].items()))),)
+    laid = arcs.head_side(nm["arc"])
+    if laid:                                               # lit on the figure, the pictures stood upright
+        what += ("laid: upright",)
+    key = hashlib.sha1(repr(what).encode("utf-8")).hexdigest()[:12]
+    folder = models_scratch()
+    combos = [(None, None)] + list(toon.COMBOS)
+    files = [os.path.join(folder, f"drawing_{key}_{t or 'real'}_{ln or 'istic'}.png") for t, ln in combos]
+    nx, ny = int(round((dbox[1] - dbox[0]) / toon.er.CELL_MM)), int(round((dbox[3] - dbox[2]) / toon.er.CELL_MM))
+    if not all(os.path.exists(f) for f in files):
+        import cupy as cp
+        eyes_x, _ = views.nominal_design(views.N_VIEWS, eye_mm, lamp_mm, band)
+        D = toon.Drawer(model, nm.get("hidden"), mp, dbox, eye_mm, float(nm.get("exposure_ev", 0.0)), lighting=nm.get("lighting"))
+        try:
+            s = arcs.span_deg(nm["arc"]) / eye_span_deg(eyes_x, eye_mm, D.R.pivot[0], D.R.pivot[2])
+            cam = D.cameras(eyes_x, s)[len(eyes_x) // 2]
+            D.find_levels(cam)
+            pics = [D.realistic(cam)] + D.draw(cam, list(toon.COMBOS))
+            for f, p in zip(files, pics):
+                tmp = f + ".part"
+                Image.fromarray(views._srgb8(_as_looked_at(cp.asnumpy(p), laid))).save(tmp, "PNG", compress_level=1)
+                os.replace(tmp, f)
+        finally:
+            D.close()
+    size = [float(v) for v in nm["own_size_mm"]]
+    if laid:
+        nx, ny, size = ny, nx, size[::-1]
+    return {"w": nx, "h": ny, "cell_mm": toon.er.CELL_MM, "size_mm": size, "laid": laid,
+            "current": nm.get("drawing"), "default": dict(toon.DEFAULT),
+            "pictures": [{"tone": t, "line": ln, "file": f} for (t, ln), f in zip(combos, files)],
+            "seconds": round(time.perf_counter() - t0, 2)}
+
+
+def _as_looked_at(pic, laid):
+    """A model's picture (design frame: rows from the rim down) as it is looked at: a model laid along the track
+    (model3d.arc.head_side +1 / -1) has its head on the right / left, the disc is turned a quarter counter-clockwise /
+    clockwise to look at it."""
+    return np.ascontiguousarray(np.rot90(pic, 1 if laid > 0 else -1)) if laid else pic
+
+
+LIGHT_PREVIEW_CELLS = 900          # 选光照's picture: at most this many cells on its longer side
+LIGHT_PREVIEW_SS = 2               # and drawn twice finer than them (the disc's drawings: toon.SS = 4)
+_LIGHT = {}                        # the last object's Drawer, kept between requests (the window asks on every let-go)
+
+
+def cmd_model_lighting(req):
+    """选光照: a placed 3D model's middle view in its drawing (realistic when it has none) under a lighting, coarser
+    than the disc's cells (at most LIGHT_PREVIEW_CELLS a side; the lines keep their millimetres):
+    {"index", "lighting": a lighting (model3d.lighting) or None for the object's own}
+    -> {"file" (grey PNG, sRGB), "w", "h", "cell_mm", "current": the object's lighting or None, "default": the default
+    lighting written out, "camera": {"right", "up", "back"}: the middle camera's frame in the model's axes (lights that
+    turn with the camera are given in it), "drawing", "exposure_ev", "seconds"}."""
+    import hashlib
+    import tempfile
+    import cupy as cp
+    from PIL import Image
+    from .model3d import arc as arcs, lighting as lt, scene, toon, views
+    from .model3d.onto_disc import eye_span_deg, mapping_of
+    ok, why = views.available()
+    if not ok:
+        raise server.ApiError(why)
+    t0 = time.perf_counter()
+    sheet = _sheet(req)
+    obj = sheet.project.resolved(_index(req, sheet))
+    if not isinstance(obj.get("model"), dict):
+        raise server.ApiError("这个对象不是 3D 模型。")
+    try:
+        nm = presets._model_note(obj, presets.Place(obj))
+        eye_mm = float(obj.get("eye_distance_mm") or presets.EYE_DISTANCE_MM)
+        lamp_mm = float(presets.viewing_of(obj)["lamp_mm"])
+        band = presets.model_band(obj)
+        lighting = lt.checked(req.get("lighting")) if req.get("lighting") is not None else nm.get("lighting")
+    except (ProjectError, ValueError) as e:
+        raise server.ApiError(str(e)) from None
+    mp, dbox = mapping_of(nm)
+    st = os.stat(nm["path"])
+    cell = max(toon.er.CELL_MM, max(dbox[1] - dbox[0], dbox[3] - dbox[2]) / LIGHT_PREVIEW_CELLS)
+    what = (nm["path"], st.st_size, st.st_mtime_ns, nm["arc"], nm.get("frame"), nm.get("hidden"), nm["framing"],
+            nm["window_px"], nm["own_size_mm"], eye_mm, lamp_mm, band, round(cell, 6))
+    if _LIGHT.get("what") != what:
+        old = _LIGHT.pop("D", None)
+        if old is not None:
+            old.close()
+        _LIGHT.clear()
+        try:
+            model = scene.open_model(nm["path"], nm.get("frame"))
+        except scene.ModelError as e:
+            raise server.ApiError(str(e)) from None
+        eyes_x, _ = views.nominal_design(views.N_VIEWS, eye_mm, lamp_mm, band)
+        D = toon.Drawer(model, nm.get("hidden"), mp, dbox, eye_mm, 0.0, cell=cell, ss=LIGHT_PREVIEW_SS)
+        s = arcs.span_deg(nm["arc"]) / eye_span_deg(eyes_x, eye_mm, D.R.pivot[0], D.R.pivot[2])
+        _LIGHT.update(what=what, D=D, cam=D.cameras(eyes_x, s)[len(eyes_x) // 2])
+    D, cam = _LIGHT["D"], _LIGHT["cam"]
+    R = D.R
+    try:
+        R.set_lighting(lighting)
+    except ValueError as e:
+        raise server.ApiError(str(e)) from None
+    drawing = nm.get("drawing")
+    # exposed as an import would expose it (render.Renderer.auto_exposure of the middle view), on the coarse cells
+    R.box, R.cell, R.W, R.H = D.box, D.cell, D.nx, D.ny
+    try:
+        R.exposure = float(R.auto_exposure(cam))
+    finally:
+        D._rows(0, D.H)
+    if drawing:
+        if drawing["tone"] in ("texture2", "flat3"):
+            D.find_levels(cam)
+        pic = D.draw(cam, [(drawing["tone"], drawing["line"])])[0]
+    else:
+        pic = D.realistic(cam)
+    key = hashlib.sha1(repr((what, repr(lighting), repr(drawing))).encode("utf-8")).hexdigest()[:12]
+    folder = models_scratch()
+    f = os.path.join(folder, f"lighting_{key}.png")
+    tmp = f + ".part"
+    Image.fromarray(views._srgb8(_as_looked_at(cp.asnumpy(pic), R.laid))).save(tmp, "PNG", compress_level=1)
+    os.replace(tmp, f)
+    right, up, back = lt.camera_frame(cam, R.pivot, R.laid)
+    B = R.basis                                            # design = model @ B.T, so model = design @ B
+    cp.get_default_memory_pool().free_all_blocks()
+    w, h = (int(D.ny), int(D.nx)) if R.laid else (int(D.nx), int(D.ny))
+    return {"file": f, "w": w, "h": h, "laid": int(R.laid), "cell_mm": float(cell), "current": nm.get("lighting"),
+            "default": lt.default(), "drawing": drawing,
+            "camera": {k: [round(float(x), 6) for x in (v @ B)] for k, v in (("right", right), ("up", up), ("back", back))},
+            "exposure_ev": round(float(R.exposure), 4), "seconds": round(time.perf_counter() - t0, 3)}
 
 
 # ---------------------------------------------------------------- the commands
+def cmd_gpu_info(req):
+    """{"cupy": its version or None, "device": the card's name or None}: whether images can be written on the
+    graphics card here (gpu.card(); CuPy packed, CUDA the computer's own). Looks once, takes a few seconds then."""
+    from . import gpu
+    cp = gpu.card()
+    if cp is None:
+        return {"cupy": None, "device": None, "why": gpu.why}
+    try:
+        name = cp.cuda.runtime.getDeviceProperties(0)["name"]
+        name = name.decode() if isinstance(name, bytes) else str(name)
+    except Exception:
+        name = "?"
+    return {"cupy": cp.__version__, "device": name}
+
+
+def cmd_gpu_check(req):
+    """gpu.check(): whether the work that needs an NVIDIA card (3D models, 无横纹写法, 管住纠错字节) can be done on this
+    computer, and if not, what is missing ("why", in words). The window asks it as such a thing is switched on.
+    "pretend" (the window's self-test): answer as a computer with that problem would (gpu.check)."""
+    from . import gpu
+    pretend = req.get("pretend")
+    return gpu.check(str(pretend) if pretend else None)
+
+
 FOREGROUND = {"ring": cmd_ring, "update_object": cmd_update_object, "frames": cmd_frames, "add_object": cmd_add_object,
               "probe": cmd_probe, "thumbs": cmd_thumbs, "arrow_for": cmd_arrow_for, "turn_picture": cmd_turn_picture,
               "calibration": cmd_calibration, "set_calibration": cmd_set_calibration, "read_discproj": cmd_read_discproj,
-              "set_project_adjust": cmd_set_project_adjust, "auto_adjust": cmd_auto_adjust, "auto_span": cmd_auto_span,
-              "export_start": cmd_export_start, "export_status": cmd_export_status, "burn_check": cmd_burn_check,
-              "burn_start": cmd_burn_start, "burn_status": cmd_burn_status, "burn_verify": cmd_burn_verify}
+              "set_project_adjust": cmd_set_project_adjust, "set_project_viewing": cmd_set_project_viewing,
+              "set_project_writing": cmd_set_project_writing,
+              "auto_adjust": cmd_auto_adjust, "auto_span": cmd_auto_span,
+              "export_start": cmd_export_start, "export_status": cmd_export_status, "iso_status": cmd_iso_status,
+              "burn_check": cmd_burn_check,
+              "burn_start": cmd_burn_start, "burn_status": cmd_burn_status, "burn_verify": cmd_burn_verify,
+              "cutout_open": cmd_cutout_open, "gpu_info": cmd_gpu_info, "gpu_check": cmd_gpu_check, "model_open": cmd_model_open,
+              "model_drawings": cmd_model_drawings, "model_lighting": cmd_model_lighting}
 BACKGROUND = {"issues": cmd_issues, "fit": cmd_fit, "health": cmd_health, "hints": cmd_hints, "preview": cmd_preview,
-              "preview_kit": cmd_preview_kit, "frame_strip": cmd_frame_strip}
+              "preview_kit": cmd_preview_kit, "frame_strip": cmd_frame_strip, "cutout_cut": cmd_cutout_cut,
+              "cutout_warm": cmd_cutout_warm, "po_rows": cmd_po_rows}
 COMMANDS = {"ping": cmd_ping, **FOREGROUND, **BACKGROUND}
 
 
@@ -1241,7 +1792,7 @@ def priority(req):
         return 0 if req.get("quality") == "quick" else 2
     if cmd == "preview_kit":                               # the selected object's at once; the others' (prefetch) after the rest
         return 3 if req.get("prefetch") else 0
-    return {"frame_strip": 0, "issues": 1, "fit": 1, "hints": 2, "health": 3}.get(cmd, 3)
+    return {"frame_strip": 0, "cutout_cut": 0, "cutout_warm": 0, "issues": 1, "fit": 1, "hints": 2, "health": 3}.get(cmd, 3)
 
 
 def queue_key(req):
@@ -1258,7 +1809,8 @@ def _error_text(e):
     if isinstance(e, (server.ApiError, ProjectError)):
         return str(e)
     traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
-    return f"后台出错：{type(e).__name__}：{e}（详细情况记在日志里）"
+    # the exception's own words (Python's English) go to the log above, not the window
+    return "后台出错，这一步没做成；原因写在日志里。"
 
 
 def run(req):
@@ -1322,7 +1874,7 @@ class Engine:
             text = json.dumps(reply, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as e:               # something that is not JSON in a result
             traceback.print_exc(file=sys.stderr)
-            text = json.dumps({"id": reply.get("id"), "ok": False, "error": f"结果写不成 JSON（{type(e).__name__}：{e}），这一步没做成。",
+            text = json.dumps({"id": reply.get("id"), "ok": False, "error": f"这一步没做成，结果写不成 JSON：{e}",
                                **{k: reply[k] for k in ("rev", "key") if k in reply}}, ensure_ascii=False)
         with self.out_lock:
             if self.broken:

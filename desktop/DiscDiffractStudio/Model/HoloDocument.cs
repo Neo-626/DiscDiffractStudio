@@ -35,9 +35,11 @@ public sealed class HoloDocument
     public static bool IsProjectFile(string path) =>
         path.EndsWith(Extension, StringComparison.OrdinalIgnoreCase) || path.EndsWith(OldExtension, StringComparison.OrdinalIgnoreCase);
     /// <summary>The file dialogs' filter for opening: both kinds.</summary>
-    public const string OpenFilter = "工程文件 (*.ddstudio.json; *.holo.json)|*.ddstudio.json;*.holo.json|所有文件|*.*";
+    public const string OpenFilter = "工程文件 (*.ddstudio.json)|*.ddstudio.json;*.holo.json|所有文件|*.*";   // (the old name opens, unnamed)
     public const int UndoDepth = 100;
     static readonly string[] ImageKeys = ["left", "right", "a", "b", "image", "depth"];
+    // "figure_layer" (人物浮动 with the figure in colour): the picture, the figure's cut-out, what the disc is drawn with
+    static readonly string[] FigureKeys = ["image", "alpha", "shown"];
 
     public JsonObject Data { get; private set; }
     public string? Path { get; private set; }
@@ -73,11 +75,15 @@ public sealed class HoloDocument
     }
 
     /// <summary>A new, empty project; `plannedPath` is where it goes when first saved (its pictures are written next
-    /// to it before that).</summary>
-    /// <summary>A new empty project; `calibration`: the numbers read from a DiscImageStudio project (the start window),
-    /// written into it (without: "auto", as older projects have it).</summary>
+    /// to it before that); `calibration`: the numbers read from a DiscImageStudio project (the start window), written
+    /// into it (without: "auto").</summary>
     public static HoloDocument CreateNew(string? plannedPath = null, JsonNode? calibration = null) =>
-        new(new JsonObject { ["version"] = 1, ["calibration"] = calibration?.DeepClone() ?? "auto", ["objects"] = new JsonArray() }, plannedPath);
+        new(new JsonObject
+        {
+            ["version"] = 1, ["calibration"] = calibration?.DeepClone() ?? "auto", ["objects"] = new JsonArray(),
+            // a new project uses the reversed turning direction; projects without "viewing" keep the original one
+            ["viewing"] = new JsonObject { ["reverse_turn"] = true },
+        }, plannedPath);
 
     /// <summary>project.load: UTF-8 (a BOM is fine), an object with a list "objects", version 1. Every reason it cannot
     /// be opened is a ProjectFileError in plain Chinese.</summary>
@@ -87,7 +93,7 @@ public sealed class HoloDocument
         try { bytes = File.ReadAllBytes(path); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
-            throw new ProjectFileError($"找不到 {path}：文件已经不在了（可能被移走或删掉了）。");
+            throw new ProjectFileError($"找不到 {path}：文件已经不在了，可能被移走或删掉了。");
         }
         catch (UnauthorizedAccessException) { throw new ProjectFileError($"没有权限读 {path}。"); }
         catch (Exception e) when (e is IOException or ArgumentException or NotSupportedException)
@@ -101,10 +107,10 @@ public sealed class HoloDocument
         try { node = PyJson.Parse(text); }
         catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or InvalidOperationException)
         {
-            throw new ProjectFileError($"{path} 不是完整的 JSON，打不开（{e.Message}）。");
+            throw new ProjectFileError($"{path} 不是完整的 JSON，打不开：{e.Message}");
         }
         if (node is not JsonObject data || (data.ContainsKey("objects") && data["objects"] is not JsonArray))
-            throw new ProjectFileError($"{path} 不是工程文件：里面要有一个对象列表（objects）。");
+            throw new ProjectFileError($"{path} 不是工程文件：里面要有一个对象列表 objects。");
         if (data.ContainsKey("version") && !(Js.Py(data["version"]) is BigInteger v && v == 1 || Js.Py(data["version"]) is double d && d == 1
                                              || Js.Py(data["version"]) is bool b && b))
             throw new ProjectFileError($"{path} 是第 {data["version"]?.ToJsonString()} 版的工程，这个程序只认第 1 版。");
@@ -268,14 +274,15 @@ public sealed class HoloDocument
         Changed();
     }
 
-    /// <summary>server.Editor._free_name: the first free letter, else "O" and the count plus one.</summary>
+    /// <summary>server.Editor._free_name: the name a new object gets, 图1, 图2 … (Picture 1 … in the English window), the
+    /// first number not used.</summary>
     public string FreeName(string? wanted = null)
     {
         var used = Enumerable.Range(0, Count).Select(Name).ToHashSet(StringComparer.Ordinal);
         if (!string.IsNullOrEmpty(wanted) && !used.Contains(wanted)) return wanted;
-        for (int k = 0; k < 26; k++)
-            if (!used.Contains(((char)('A' + k)).ToString())) return ((char)('A' + k)).ToString();
-        return $"O{used.Count + 1}";
+        string stem = Ui.Lang.English ? "Picture " : "图";
+        for (int k = 1; ; k++)
+            if (!used.Contains(stem + k)) return stem + k;
     }
 
     // ---- objects -----------------------------------------------------------------------------------------
@@ -321,6 +328,9 @@ public sealed class HoloDocument
             if (res.ContainsKey(key)) res[key] = Paths.AbsSpec(res[key], b);
         if (res.ContainsKey("frames")) res["frames"] = Paths.ExpandFrames(res["frames"], b, Js.Get(res, "count"));
         if (res["tint"] is JsonObject tint && tint.ContainsKey("mask")) tint["mask"] = Paths.AbsSpec(tint["mask"], b);
+        if (res["figure_layer"] is JsonObject layer)
+            foreach (string key in FigureKeys)
+                if (layer.ContainsKey(key)) layer[key] = Paths.AbsSpec(layer[key], b);
         if (res["views"] is JsonArray views)
             foreach (var v in views)
                 if (v is JsonObject vo && vo.ContainsKey("image")) vo["image"] = Paths.AbsSpec(vo["image"], b);
@@ -368,6 +378,15 @@ public sealed class HoloDocument
         return null;
     }
 
+    /// <summary>The list's words for a 人物浮动 object (its figure and its background each grey or in colour).</summary>
+    public static string FloatWords(bool colourFigure, bool colourBack) => (colourFigure, colourBack) switch
+    {
+        (false, false) => "人物浮动",
+        (true, false) => "人物浮动 人物彩色",
+        (false, true) => "人物浮动 背景彩色",
+        _ => "人物浮动 全彩",
+    };
+
     /// <summary>Everything the window shows of object `index` (cached until the project changes).</summary>
     public ObjectInfo Info(int index)
     {
@@ -408,6 +427,17 @@ public sealed class HoloDocument
             try { crop = c.Select(Js.Float).ToArray(); } catch (PlaceError) { crop = null; }
         }
         bool colour = preset is "color" or "colorflip" || (obj is not null && Js.Truthy(Js.Get(obj, "tint")));
+        // 人物浮动 (an 黑白动画, or a 彩色动画 when its background is in colour): with the figure written apart (人物彩色
+        // or 背景彩色) its frames hold the background alone; the disc shows the picture the engine made for that
+        var floatSpec = (obj?["source"] as JsonObject)?["float"] as JsonObject;
+        bool floating = preset is "animation" or "color" && floatSpec is not null;
+        bool colourFigure = floating && Js.Py(floatSpec!["figure"]) is "colour" or "color";
+        bool colourBack = floating && Js.Py(floatSpec!["background"]) is "colour" or "color";
+        if (floating && res?["figure_layer"] is JsonObject figureLayer && Js.Py(figureLayer["shown"]) is string shown && File.Exists(shown))
+        {
+            (firstPath, firstFrame, firstText) = (shown, null, shown);
+            colour = true;
+        }
         double brightness = 1.0;
         if (obj is not null && Js.Has(obj, "brightness"))
         {
@@ -417,12 +447,23 @@ public sealed class HoloDocument
         string kind = !string.IsNullOrEmpty(preset) ? preset : obj is not null && obj.ContainsKey("views") ? "views" : "";
         string effect = kind switch
         {
-            "stereo" => "立体", "animation" => "黑白动画", "color" => "彩色动画", "flip" => "黑白两帧切换", "colorflip" => "彩色两帧切换", "single" => "单张",
+            "stereo" => "立体", "animation" => "黑白动画", "color" => "彩色动画", "flip" => "黑白两帧切换", "colorflip" => "彩色两帧切换", "single" => "单张图",
             "chart" => "测试图", "views" => "自定义视图", _ => kind,
         };
-        if (kind is "animation" or "color" && obj?["frames"] is JsonArray frames) effect += $" {frames.Count} 帧";
+        // 立体 from one photograph with more than two views is a 黑白动画 of those views (depth3d.py)
+        bool depthViews = preset == "animation" && (obj?["source"] as JsonObject)?["depth3d"] is JsonObject;
+        if (floating)
+        {
+            effect = FloatWords(colourFigure, colourBack);
+            if (!colourBack && obj?["frames"] is JsonArray ff && ff.Count != 8) effect += $" {ff.Count} 帧";
+        }
+        else if (depthViews && obj?["frames"] is JsonArray dv) effect = $"立体 {dv.Count} 个视角";
+        // a 3D model: written as 二值全息 or 光栅拼接 (Ui.ModelWrite: its "write", else as its drawing says)
+        else if (preset == "animation" && (obj?["source"] as JsonObject)?["model"] is JsonObject)
+            effect = Ui.ModelWrite.Of(obj) == Ui.ModelWrite.Mosaic ? "3D 模型 光栅拼接" : "3D 模型 二值全息";
+        else if (kind is "animation" or "color" && obj?["frames"] is JsonArray frames) effect += $" {frames.Count} 帧";
         string where = frame is null ? "—" : Geo.SlotAt(frame.CX, frame.CY) is int s ? $"{s} 点钟"
-                                                 : $"({Py.Fixed(frame.CX, 0)}, {Py.Fixed(frame.CY, 0)})";
+                                                 : $"{Py.Fixed(frame.CX, 0)}, {Py.Fixed(frame.CY, 0)}";
         int pictures = preset switch
         {
             "stereo" or "flip" or "colorflip" => 2,
@@ -473,6 +514,9 @@ public sealed class HoloDocument
                     copy["frames"] = Paths.Relative(JsonValue.Create(Paths.IsAbs(pattern) ? pattern : Paths.Join(oldBase, pattern)), newBase);
                 if (copy["tint"] is JsonObject tint && tint.ContainsKey("mask"))
                     tint["mask"] = Paths.Relative(Paths.AbsSpec(tint["mask"], oldBase), newBase);
+                if (copy["figure_layer"] is JsonObject layer)
+                    foreach (string key in FigureKeys)
+                        if (layer.ContainsKey(key)) layer[key] = Paths.Relative(Paths.AbsSpec(layer[key], oldBase), newBase);
                 if (copy["views"] is JsonArray views)
                     foreach (var v in views)
                         if (v is JsonObject vo && vo.ContainsKey("image")) vo["image"] = Paths.Relative(Paths.AbsSpec(vo["image"], oldBase), newBase);

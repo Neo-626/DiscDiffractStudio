@@ -257,8 +257,8 @@ public sealed class PrimaryButton : Button
     }
 }
 
-/// <summary>The three columns: list | disc | properties, with splitters the user can drag. The
-/// side widths are kept in 96-DPI units; only a drag by the user changes them.</summary>
+/// <summary>The three columns: list | disc | properties, with draggable splitters. The
+/// side widths are kept in 96-DPI units; only a drag changes them.</summary>
 public sealed class EditorWorkspace : Panel
 {
     readonly SplitContainer outer, inner;

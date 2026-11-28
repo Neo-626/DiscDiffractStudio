@@ -2,7 +2,7 @@
 
 What decides whether material works is how far the parts of the picture move between the neighbouring frames that
 are actually written, in mm on the disc, and how much light the picture puts on the disc. This measures the frames
-an object uses, cropped and shaped the way it builds them (the method was checked against made-up moves):
+an object uses, cropped and shaped the way it builds them:
 
   every pair of neighbouring frames is brought to a grid GRID_W wide, cut into blocks, and each block's shift is
   found by phase correlation (the peak smoothed to a Gaussian so that a three-point fit does not lock onto whole
@@ -42,21 +42,18 @@ GOOD_MM, LIMIT_MM = 0.07, 0.145                    # half and one arc minute at 
 LIGHT_PCT = (3.0, 10.0)                            # light change between neighbouring frames: good, limit (a judgement)
 DARK_LEVEL = 0.02                                  # a cell this dark is lost in the filler's own glow
 # brightness of the subject: the mean lit share per view over the cells that are lit at all (more than DARK_LEVEL),
-# so that a figure on black is judged by the figure. On burned discs, heads that looked bright are 0.375-0.38, an
-# orbit that looked much darker 0.16-0.17. Good from, limit:
+# so that a figure on black is judged by the figure (a bright subject is about 0.38, a dark one about 0.16).
+# Good from, limit:
 LIT = (0.25, 0.18)
 SIGMA = 1.5                                        # px: width of the smoothed correlation peak
 
 # near and far apart per pair, mm: (flat below, good from, good to, smeared above) for each kind of effect
-SPREAD = {# animation where the eyes get different frames (12 / 6 o'clock). On real discs: 0.37 mm looked good (a
-          # little smeared), 0.59 mm showed almost no ghosting
+SPREAD = {# animation where the eyes get different frames (12 / 6 o'clock)
           "turn": (0.06, 0.1, 0.3, 0.6),
-          "stereo": (0.15, 0.3, 1.1, 1.5),        # the two pictures of a stereo pair (disparity; to be checked on a disc)
+          "stereo": (0.15, 0.3, 1.1, 1.5),        # the two pictures of a stereo pair (disparity)
           "tilt": (None, 0.0, 0.3, 0.6),          # animation played by tilting (3 / 9 o'clock): the motion per step
-                                                  # (on a real disc 0.31 and 0.37 mm both looked very good)
           # six colour frames: one eye gets the red, green and blue of frames 1-3, the other of 4-6, so neighbouring
-          # frames apart show as colour fringes. On a real disc 0.23 mm per pair looked very good: the turn
-          # animation's range
+          # frames apart show as colour fringes
           "color": (None, 0.0, 0.3, 0.45)}
 KIND_NAMES = {"turn": "左右转盘换帧的黑白动画", "stereo": "立体对", "tilt": "俯仰换帧的黑白动画", "color": "彩色动画",
               "flip": "黑白两帧切换", "single": "单张图"}
@@ -69,7 +66,7 @@ def _grid(spec, crop, aspect):
     im = frames_mod.open_image(spec)
     fmt = getattr(im, "format", None)
     if fmt in ("JPEG", "MPO"):                             # big camera pictures: let the decoder shrink them first
-        im.draft("RGB", (GRID_W * 4, GRID_W * 4))          # (Sony cameras write MPO: the picture plus a small preview)
+        im.draft("RGB", (GRID_W * 4, GRID_W * 4))          # (some cameras write MPO: the picture plus a small preview)
     single = fmt == "MPO" or getattr(im, "n_frames", 1) == 1
     im = frames_mod.open_rgb(spec) if im.mode not in ("RGB", "L") or not single else im.convert("RGB")
     box = frames_mod.crop_box(im.size, crop, aspect)

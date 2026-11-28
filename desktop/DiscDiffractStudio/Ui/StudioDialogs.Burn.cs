@@ -9,7 +9,9 @@ namespace DiscDiffractStudio.Ui;
 public interface IBurnBackend
 {
     Task<JsonObject> Status();
-    Task<JsonObject> Check(string iso);
+    /// <summary>otherCalibration: this blank disc goes with the calibration the image was made with, though
+    /// DiscImageStudio holds a newer one (without it such an image does not pass the check).</summary>
+    Task<JsonObject> Check(string iso, bool otherCalibration = false);
     Task<JsonObject> Start(string iso, bool confirmed, string who);
     Task<JsonObject> Verify(string iso, string logDir);
 }
@@ -35,7 +37,8 @@ public sealed class EngineBurnBackend(IStudioHost host) : IBurnBackend
         await EngineCalls.Call(host, cmd, more) as JsonObject ?? throw new EngineError("引擎没有说出光驱的状态。");
 
     public Task<JsonObject> Status() => Ask("burn_status");
-    public Task<JsonObject> Check(string iso) => Ask("burn_check", new JsonObject { ["iso"] = iso });
+    public Task<JsonObject> Check(string iso, bool otherCalibration = false) =>
+        Ask("burn_check", new JsonObject { ["iso"] = iso, ["other_calibration"] = otherCalibration });
     public Task<JsonObject> Start(string iso, bool confirmed, string who) =>
         Ask("burn_start", new JsonObject { ["iso"] = iso, ["confirmed"] = confirmed, ["who"] = who });
     public Task<JsonObject> Verify(string iso, string logDir) => Ask("burn_verify", new JsonObject { ["iso"] = iso, ["log_dir"] = logDir });

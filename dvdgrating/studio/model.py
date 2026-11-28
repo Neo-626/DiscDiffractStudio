@@ -503,6 +503,24 @@ class Worker:
 
 # ---------------------------------------------------------------- jobs (run in the worker, on copies)
 QUICK_CELL_MM = 0.15                   # the quick diffraction preview builds on cells this large (9 times fewer than 0.05)
+# what the window builds for its checks and fine previews is held in memory (up to six objects): an object of many
+# frames on many fine cells (255 frames of 48 x 33 mm on 0.025 mm cells: 2.6 GB) is built for them on coarser cells,
+# at most this many cells x frames (some 160 MB). The export always builds on the object's own cells.
+FINE_MOST = 40_000_000
+
+
+def check_cell(project, index):
+    """The cell the window's checks and fine previews build object `index` on: its own, or coarser when it would hold
+    more than FINE_MOST cells x frames (None: its own)."""
+    res = project.resolved(index)
+    try:
+        place = Place(res).as_drawn()
+        n = max(1, len(presets.material_specs(res)))
+    except (ProjectError, KeyError, TypeError, ValueError):
+        return None
+    if place.nx * place.ny * n <= FINE_MOST:
+        return None
+    return round(float(place.cell * np.sqrt(place.nx * place.ny * n / FINE_MOST)) + 0.0005, 3)
 
 
 def with_cells(project, index, cell_mm):
@@ -538,6 +556,9 @@ class Builds:
 
     def peek(self, project, index):
         """What get() would give at once, or None when the object is not built yet (nothing is built here)."""
+        cell = check_cell(project, index)
+        if cell is not None:
+            project = with_cells(project, index, cell)
         key = self.key(project, index)
         with self.lock:
             hit = self.cache.get(key)
@@ -546,7 +567,10 @@ class Builds:
             return hit
 
     def get(self, project, index, cell_mm=None):
-        """(picture, note, cache dict) of object `index`; cell_mm: built on cells this large (with_cells)."""
+        """(picture, note, cache dict) of object `index`; cell_mm: built on cells this large (with_cells); without
+        it on the object's own, or on coarser ones when it is very large (check_cell)."""
+        if cell_mm is None:
+            cell_mm = check_cell(project, index)
         if cell_mm is not None:
             project = with_cells(project, index, cell_mm)
         key = self.key(project, index)
@@ -564,6 +588,8 @@ class Builds:
         try:
             pic, note = pj._build_one(project, index)
             keep_tables(pic)
+            if getattr(pic, "partner", None) is not None:  # its figure layer (presets.build_object)
+                keep_tables(pic.partner)
             hit = (pic, note, {"_lock": threading.Lock()})
             with self.lock:
                 self.cache[key] = hit
@@ -578,7 +604,7 @@ class Builds:
 
 def keep_tables(pic):
     """A picture built for the previews is not changed afterwards: remember what every preview of it asks for again,
-    its area shares and its carriers' period stretch (a preview 294 -> 94 ms, the same images). The
+    its area shares and its carriers' period stretch (previews about three times quicker, the same images). The
     arrays are made read-only, so that nothing can change them behind the previews' back."""
     shares = pic.area_shares()
     shares.flags.writeable = False

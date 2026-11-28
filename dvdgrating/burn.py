@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from .export import calibration_is_stale
+from .export import calibration_id, calibration_is_stale, calibration_notes
 from .geometry import preset_from_meta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +32,33 @@ VERIFY = os.path.join(ROOT, "scripts", "verify_disc.py")
 SPEED_X = 4.0
 CHECK_GOOD_FOR_S = 900                      # a check older than this is done again before a burn
 ACTIONS = {2: "准备", 3: "准备", 4: "写入", 5: "写完，正在收尾", 6: "完成", 7: "封盘"}
+# An image made with another calibration than DiscImageStudio's newest. One pack of blank discs can hold two kinds,
+# each with a calibration of its own, so the newest may be the wrong one: the person at the page says which
+# calibration this disc goes with, and that is written into the burn's record.
+STALE_STOP = ("这个镜像不是用 DiscImageStudio 里最新的那份标定生成的。要刻的盘如果是按最新那份标定的那种，刻出来的画面会被旋转并斜切。"
+              "这张空白盘配的确实是镜像用的这份标定，就勾上“这张盘配的就是这份标定”再刻；不是的话，先用最新的标定重新生成 ISO。")
+OTHER_CALIBRATION = "已确认这张盘配的是镜像用的这份标定，不是 DiscImageStudio 里最新的那份"
 _WRITTEN = re.compile(r"action=(\d+)\s+written=(\d+)/(\d+)")
+# what the burn script says (scripts/burn_iso.ps1, English, kept so in its records) in the window's words
+_PLAIN = (("whole number of ECC blocks", "ISO 文件不完整：重新生成一次。"),
+          ("is not a DVD-R", "光驱里的盘不是单层 DVD-R：换一张空白的单层 DVD-R。"),
+          ("single-layer DVD-R", "光驱里的盘不是单层 DVD-R：换一张空白的单层 DVD-R。"),
+          ("is not blank", "光驱里的盘不是空白的：换一张空白盘。"),
+          ("free sectors", "盘上的空间不够放这个 ISO：换一张空白的单层 DVD-R。"),
+          ("write speed", "这张盘不支持软件用的刻录速度：换一张别的盘试试。"),
+          ("SHA-256 of the image", "ISO 文件和生成时的不一样了：重新生成一次。"),
+          ("not supported", "光驱不支持这张盘：换一张空白的单层 DVD-R。"),
+          ("no IMAPI2 recorder", "没有找到光驱：插好光驱再试。"),
+          ("more than one recorder", "接了不止一个光驱：只留要用的那一个。"))
+
+
+def plain_problem(text):
+    """A problem of the burn script in the words the window shows (unknown ones as they are)."""
+    t = str(text)
+    for key, words in _PLAIN:
+        if key in t:
+            return words
+    return t
 
 
 def unavailable():
@@ -40,7 +66,7 @@ def unavailable():
     if os.name != "nt":
         return "刻录用的是 Windows 自带的 IMAPI2，只能在 Windows 上做。"
     if (getattr(sys, "frozen", False) and not BUNDLED) or not (os.path.exists(SCRIPT) and os.path.exists(VERIFY)):
-        return "这个版本里没有刻录脚本（scripts\\burn_iso.ps1、scripts\\verify_disc.py）。请用源码版的编辑器刻录。"
+        return "这个版本里没有刻录脚本，刻不了盘。"          # (scripts\burn_iso.ps1, scripts\verify_disc.py)
     return None
 
 
@@ -68,6 +94,17 @@ def _read_json(path):
         return json.load(f)
 
 
+def _log_note(log_dir, step, text):
+    """What went wrong in the program's own terms (an exception's name, the script's English): into the burn's
+    record folder, not the window."""
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "engine-notes.txt"), "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{step}\t{text}\n")
+    except OSError:
+        pass
+
+
 def _run(cmd, on_line=None):
     """Run a console program without a window; returns (exit code, lines)."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -93,17 +130,22 @@ def image_record(iso):
     if not os.path.exists(iso):
         raise ValueError(f"没有这个文件：{iso}")
     if not os.path.exists(layout):
-        raise ValueError("镜像旁边没有它的布局文件（_layout.json）：不知道它是用哪份标定生成的，这里不刻。")
+        raise ValueError("镜像旁边没有同名的 _layout.json 布局文件，不知道它是用哪份标定生成的，不能刻。")
     meta = _read_json(layout)
     if not meta.get("iso_sha256"):
-        raise ValueError("布局文件里没有镜像的 SHA-256（导出时没有写 ISO？）。")
+        raise ValueError("这个 ISO 的生成没有做完：重新生成一次。")
     g = meta["geometry"]
-    return {"sha256": str(meta["iso_sha256"]).upper(), "calibration": meta.get("calibration", ""),
-            "numbers": [g["inner_mm"], g["outer_mm"], g["total_sectors"], g["pitch_linear"], g["pitch_quadratic"], g["pitch_cubic"]],
+    preset = preset_from_meta(meta)
+    notes, _ = calibration_notes(preset)                   # which calibration the numbers are
+    numbers = [g["inner_mm"], g["outer_mm"], g["total_sectors"], g["pitch_linear"], g["pitch_quadratic"], g["pitch_cubic"]]
+    # id: as the engine's "calibration" gives it for a project, so that the window sees an image of another calibration
+    # than the project's
+    return {"sha256": str(meta["iso_sha256"]).upper(), "calibration": meta.get("calibration", ""), "numbers": numbers,
+            "id": calibration_id(preset),
             "lines": [f"标定：{meta.get('calibration', '')}",
                       f"  内径 {g['inner_mm']!r} mm，外径 {g['outer_mm']!r} mm，{g['total_sectors']} 扇区",
-                      f"  轨距系数 {g['pitch_linear']!r}、{g['pitch_quadratic']!r}、{g['pitch_cubic']!r}"],
-            "stale": bool(calibration_is_stale(preset_from_meta(meta))), "layout": layout}
+                      f"  轨距系数 {g['pitch_linear']!r}、{g['pitch_quadratic']!r}、{g['pitch_cubic']!r}"] + notes,
+            "stale": bool(calibration_is_stale(preset)), "layout": layout}
 
 
 class Burner:
@@ -148,34 +190,45 @@ class Burner:
             self.s = {"state": state, "started": time.time(), **more}
 
     # ---- check (reads only) ---------------------------------------------------------------------
-    def check(self, iso):
+    def check(self, iso, other_calibration=False):
+        """other_calibration: the person at the page has said that this blank disc goes with the calibration the
+        image was made with, though DiscImageStudio holds a newer one (see OTHER_CALIBRATION)."""
         iso = os.path.abspath(iso)
         self._begin("checking", iso=iso, phase="读布局文件")
         self.checked = None
-        threading.Thread(target=self._check, args=(iso,), daemon=True).start()
+        threading.Thread(target=self._check, args=(iso, other_calibration is True), daemon=True).start()
         return self.state()
 
-    def _check(self, iso):
+    def _check(self, iso, other_calibration=False):
         s = self.s
         try:
             rec = image_record(iso)
             log_dir = log_dir_for(iso)
-            s.update(phase="检查光驱和盘，核对镜像的 SHA-256（约半分钟）", log_dir=log_dir, image=rec)
+            s.update(phase="检查光驱和盘，核对镜像，约半分钟", log_dir=log_dir, image=rec)
             code, lines = _script(iso, rec["sha256"], log_dir)
             pre_path = os.path.join(log_dir, "preflight.json")
             pre = _read_json(pre_path) if os.path.exists(pre_path) and os.path.getmtime(pre_path) >= s["started"] - 1 else None
-            problems = list(pre.get("problems") or []) if pre else []
-            if isinstance(problems, str):
-                problems = [problems]
-            if rec["stale"]:
-                problems.append("这个镜像不是用 DiscImageStudio 里最新的那份标定生成的：刻出来的画面会被旋转并斜切。先用新标定重新导出。")
+            problems = pre.get("problems") or [] if pre else []
+            problems = [plain_problem(p) for p in ([problems] if isinstance(problems, str) else problems)]
+            if rec["stale"] and not other_calibration:
+                problems.append(STALE_STOP)
             if pre is None:
-                problems.append("没有读到光驱和盘的状态：" + " ".join(lines[-3:])[-400:])
-            s.update(state="checked", ok=not problems and code == 0, problems=problems, preflight=pre, seconds=time.time() - s["started"])
+                # the script's own last lines (English, with its line numbers) stay in its log
+                raw = " ".join(lines[-3:])
+                said = plain_problem(raw)
+                problems.append(said if said != raw else "没有读到光驱和盘的状态：光驱没接好，或者正被别的程序占着。")
+                _log_note(log_dir, "check", raw)
+            s.update(state="checked", ok=not problems and code == 0, problems=problems, preflight=pre, seconds=time.time() - s["started"],
+                     other_calibration=bool(rec["stale"] and other_calibration))
             if s["ok"]:
-                self.checked = {"iso": iso, "sha256": rec["sha256"], "log_dir": log_dir, "time": time.time()}
+                self.checked = {"iso": iso, "sha256": rec["sha256"], "log_dir": log_dir, "time": time.time(),
+                                "other_calibration": s["other_calibration"]}
         except (ValueError, OSError, KeyError) as e:
-            s.update(state="checked", ok=False, problems=[str(e)], seconds=time.time() - s["started"])
+            # our own ValueErrors are in the window's words; a key missing or a file unreadable is said plainly
+            said = (str(e) if isinstance(e, ValueError)
+                    else "ISO 旁边的布局文件不完整，不知道这个 ISO 是怎么生成的：重新生成一次。" if isinstance(e, KeyError)
+                    else f"读不了文件：{e.strerror or e}")
+            s.update(state="checked", ok=False, problems=[said], seconds=time.time() - s["started"])
 
     # ---- the one attempt -----------------------------------------------------------------------
     def start(self, iso, confirmed, who=None):
@@ -184,14 +237,16 @@ class Burner:
         iso = os.path.abspath(iso)
         c = self.checked
         if confirmed is not True:
-            raise ValueError("刻录要在页面上勾选确认以后才开始。")
+            raise ValueError("刻录要在窗口里勾选确认以后才开始。")
         if not c or c["iso"] != iso or time.time() - c["time"] > CHECK_GOOD_FOR_S:
-            raise ValueError("先做一次检查（光驱、盘、镜像、标定），检查通过后 15 分钟内开始刻录。")
+            raise ValueError("先做一次检查，检查通过后 15 分钟内开始刻录。")
         if os.path.exists(os.path.join(c["log_dir"], "burn-attempt.json")):
             raise ValueError("这个记录文件夹里已经有一次刻录：重新检查后再开始。")
         self._begin("burning", iso=iso, log_dir=c["log_dir"], sha256=c["sha256"], phase="准备", progress=0.0)
         self.checked = None
         who = re.sub(r'["\r\n]+', " ", str(who)).strip()[:200] if who else "在编辑器的刻录对话框里勾选确认后点击开始"
+        if c.get("other_calibration"):                     # it goes into burn-attempt.json with the authorization
+            who += "；" + OTHER_CALIBRATION
         who += "，" + time.strftime("%Y-%m-%d %H:%M:%S")
         threading.Thread(target=self._burn, args=(iso, c["sha256"], c["log_dir"], who), daemon=True).start()
         return self.state()
@@ -208,10 +263,11 @@ class Burner:
             else:
                 detail = _read_json(failure).get("result", {}) if os.path.exists(failure) else {}
                 s.update(state="failed", burned=False, seconds=time.time() - s["started"],
-                         error=(detail.get("Error") or " ".join(lines[-3:]))[-500:], stage=detail.get("Stage"))
+                         error=plain_problem((detail.get("Error") or " ".join(lines[-3:]))[-500:]), stage=detail.get("Stage"))
         except Exception as e:                  # whatever went wrong here: say what the script's own files say
             burned = os.path.exists(result)
-            s.update(burned=burned, error=f"{type(e).__name__}: {e}")
+            _log_note(log_dir, "burn", f"{type(e).__name__}: {e}")       # (the exception's name: the log, not the window)
+            s.update(burned=burned, error="刻录程序中途出了意外，盘可能没有写完。")
             if not burned:
                 s.update(state="failed", seconds=time.time() - s["started"])
         if burned:
@@ -228,15 +284,19 @@ class Burner:
 
     def _verify(self, iso, log_dir, first=False):
         s = self.s
-        s.update(state="verifying", phase="回读抽检（约半分钟）")
+        s.update(state="verifying", phase="回读抽检，约半分钟")
         try:
-            drive = "G:"
+            drive = None                       # never guessed: only the letter the check saw
             pre = os.path.join(log_dir, "preflight.json")
             if os.path.exists(pre):
                 volumes = (_read_json(pre).get("device") or {}).get("Volumes") or []
                 volumes = [volumes] if isinstance(volumes, str) else volumes
                 if volumes:
                     drive = str(volumes[0]).rstrip("\\")
+            if not drive:
+                s.update(state="done", readback=None, readback_ok=False, seconds=time.time() - s["started"],
+                         readback_note="没有回读：不知道光驱的盘符。")
+                return
             if first:
                 time.sleep(6)                  # the drive takes a moment to show the closed disc
             n = 1
@@ -249,7 +309,9 @@ class Burner:
             rb = _read_json(path) if os.path.exists(path) else None
             ok = bool(rb) and code == 0 and rb.get("blocks_read", 0) > 0 and not rb.get("different") and not rb.get("read_errors")
             s.update(state="done", readback=rb, readback_ok=ok, readback_file=path if rb else None, seconds=time.time() - s["started"],
-                     readback_note=None if ok else ("没有读到盘（盘不在光驱里，或者光驱还没认出它）。" if not rb or not rb.get("blocks_read")
+                     readback_note=None if ok else ("没有读到盘：盘不在光驱里，或者光驱还没认出它。" if not rb or not rb.get("blocks_read")
                                                     else "读回来的块和镜像不一样，或者有读错。"))
         except Exception as e:                  # the burn itself is over: only the read-back is in doubt
-            s.update(state="done", readback=None, readback_ok=False, readback_note=f"{type(e).__name__}: {e}", seconds=time.time() - s["started"])
+            _log_note(log_dir, "readback", f"{type(e).__name__}: {e}")
+            s.update(state="done", readback=None, readback_ok=False, readback_note="回读中途出了意外，没有读完。",
+                     seconds=time.time() - s["started"])

@@ -38,16 +38,30 @@ bundle of the Python code with the libraries below.
 | Pillow | 13.0 | MIT-CMU | <https://python-pillow.org> |
 | imageio-ffmpeg | 0.8 | BSD-2-Clause | <https://github.com/imageio/imageio-ffmpeg> |
 | FFmpeg (essentials build by gyan.dev, carried by imageio-ffmpeg) | 9.0.2 | GPL-3.0 (built with `--enable-gpl --enable-version3`) | <https://ffmpeg.org>, <https://www.gyan.dev/ffmpeg/builds/> |
-| ONNX Runtime | 1.31 | MIT | <https://github.com/microsoft/onnxruntime> |
+| ONNX Runtime (GPU build) | 1.31 | MIT | <https://github.com/microsoft/onnxruntime> |
+| CuPy (CUDA 13 build) | 14.2 | MIT | <https://cupy.dev> |
+| fastrlock | 0.8 | MIT | <https://github.com/scoder/fastrlock> |
+| cuda-pathfinder | 1.9 | Apache-2.0 | <https://github.com/NVIDIA/cuda-python> |
 | Protocol Buffers (Python) | 7.36 | BSD-3-Clause | <https://github.com/protocolbuffers/protobuf> |
 | FlatBuffers (Python) | 25.12 | Apache-2.0 | <https://github.com/google/flatbuffers> |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause | <https://github.com/pypa/packaging> |
-| Depth Anything V2 Small, ONNX (`engine/_internal/models/depth_anything_v2_small/model.onnx`) | — | Apache-2.0 | Model: Lihe Yang et al., <https://github.com/DepthAnything/Depth-Anything-V2>; ONNX conversion: <https://huggingface.co/onnx-community/depth-anything-v2-small> |
 
 The source code of FFmpeg is available from <https://ffmpeg.org/download.html>; the build configuration is printed
 by `ffmpeg -version`. The release carries the license texts of these components in its `licenses/` folder; the
-GPL-3.0 text is [LICENSE](LICENSE), and `licenses/apache-2.0.txt` is the Apache-2.0 text that FlatBuffers and the
-depth model are under.
+GPL-3.0 text is [LICENSE](LICENSE), and `licenses/apache-2.0.txt` is the Apache-2.0 text that FlatBuffers and
+cuda-pathfinder are under. CUDA and cuDNN are not included; they are installed on the computer by its user.
+
+## Models downloaded by the program
+
+These models are not in the release archive. The program downloads them from this project's release page when a
+feature first needs them (`DiscDiffractStudio-models-cutout-*.zip`, `DiscDiffractStudio-models-depth-*.zip`); each zip
+carries their license texts.
+
+| Model | Used for | License | Source |
+|---|---|---|---|
+| SAM 2.1 Hiera Large, converted to ONNX (image encoder; prompt encoder and mask decoder) | Paint the figure | Apache-2.0 | Meta AI, <https://github.com/facebookresearch/sam2> |
+| InSPyReNet, base checkpoint as distributed with transparent-background, converted to ONNX | Paint the figure | MIT | Taehun Kim, <https://github.com/plemeri/InSPyReNet>, <https://github.com/plemeri/transparent-background> |
+| Depth Anything V2 Small, ONNX | Stereo from one photo | Apache-2.0 | Lihe Yang et al., <https://github.com/DepthAnything/Depth-Anything-V2>; ONNX: <https://huggingface.co/onnx-community/depth-anything-v2-small> |
 
 ## Pictures
 

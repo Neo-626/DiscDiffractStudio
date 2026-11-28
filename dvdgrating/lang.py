@@ -181,6 +181,50 @@ def _sentences(s, level=0):
     return out
 
 
+# a line the code put together from pieces ("…" + "，箭头{0}" + "：…"): the catalogue has each piece, starting with its
+# mark. The last resort, where the rest leaves Chinese: the line is cut before every comma, colon, semicolon, list comma
+# and opening bracket and before and after every sentence end, and the longest runs of cuts the catalogue has whole are
+# taken.
+_JOIN_CUT = re.compile(r"(?=[，：；、（。！？])|(?<=[。！？])")
+_JOIN_MARKS = "，：；、（"
+
+
+def _joined(s):
+    pieces = [p for p in _JOIN_CUT.split(s) if p]
+    out, i = "", 0
+    while i < len(pieces):
+        en = None
+        for j in range(len(pieces) - 1, i - 1, -1):
+            if i == 0 and j == len(pieces) - 1:
+                continue                                    # the whole line: already tried
+            en = _whole("".join(pieces[i:j + 1]), 1)
+            if en is not None and not CJK.search(en):         # a template half filled with Chinese is no match
+                i = j + 1
+                break
+            en = None
+        if en is None:
+            piece = pieces[i]
+            i += 1
+            en = _whole(piece, 1)                               # (a user's Chinese name in it)
+            if en is None:
+                mark = piece[0] if piece[0] in _JOIN_MARKS else ""
+                body = piece[len(mark):]
+                en = mark + ((_whole(body, 1) or _sentences(body)) if body else "")
+        if out and out[-1] in ".!?" and en and en[0] not in " \n":
+            out += " "
+        out += en
+    return out
+
+
+def _line_joined(line):
+    core = line.rstrip("\n")
+    std = _whole(line, 0) or _sentences(line)
+    if not CJK.search(std) or not core:
+        return std
+    j = _joined(core) + line[len(core):]
+    return j if len(CJK.findall(j)) < len(CJK.findall(std)) else std
+
+
 PUNCT = [("。", ". "), ("，", ", "), ("：", ": "), ("；", "; "), ("！", "! "), ("？", "? "), ("（", " ("), ("）", ") "),
          ("、", ", "), ("“", '"'), ("”", '"'), ("‘", "'"), ("’", "'"), ("《", '"'), ("》", '"'), ("～", "~"), ("　", " ")]
 
@@ -208,6 +252,10 @@ def t(s):
         wide = _whole(s, 0, loose=True)
         if wide is not None and len(CJK.findall(wide)) < len(CJK.findall(out)):
             out = wide
+    if CJK.search(out):                                     # a line put together from pieces
+        joined = "".join(_line_joined(line) for line in re.split(r"(?<=\n)", s) if line)
+        if len(CJK.findall(joined)) < len(CJK.findall(out)):
+            out = joined
     out = _tidy(out)
     _cache[s] = out
     return out

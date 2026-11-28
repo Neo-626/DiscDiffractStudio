@@ -288,8 +288,8 @@ public sealed class Pictures : IDisposable
     // ---- 画面转 90°: shown turned at once, before the engine has answered -------------------------------------------
     readonly Dictionary<int, (Bitmap Bitmap, bool Held)> turnedStandIn = [];
 
-    /// <summary>The picture object `o` shows now, turned a quarter clockwise, takes its place at once (the user clicked
-    /// 画面转 90°): it stays until EndTurned and, after that, until the exact picture of the new frames is made.
+    /// <summary>The picture object `o` shows now, turned a quarter clockwise, takes its place at once (画面转 90°
+    /// clicked): it stays until EndTurned and, after that, until the exact picture of the new frames is made.
     /// False when there is no picture to turn yet.</summary>
     public bool HoldTurned(ObjectInfo o)
     {
@@ -580,7 +580,7 @@ public sealed class Pictures : IDisposable
 
     static SourceEntry ReadSource(string path, int? frame)
     {
-        if (Unreadable.Contains(Path.GetExtension(path).ToLowerInvariant())) return new(null, 0, 0, "盘面上画不出这种素材（导出照常）");
+        if (Unreadable.Contains(Path.GetExtension(path).ToLowerInvariant())) return new(null, 0, 0, "盘面上画不出这种素材，生成 ISO 照常");
         if (!File.Exists(path)) return new(null, 0, 0, "找不到图片");
         try
         {

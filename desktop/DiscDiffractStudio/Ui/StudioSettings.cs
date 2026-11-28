@@ -22,6 +22,8 @@ public sealed class StudioSettings
     public int[]? Bounds { get; set; }
     public bool Maximized { get; set; }
     public string? LastFolder { get; set; }
+    /// <summary>人物浮动 has been placed here before: its models are opened as soon as a single picture is about to be placed.</summary>
+    public bool UsedFloat { get; set; }
     /// <summary>"en" or "zh", chosen at the first start (null: not chosen yet).</summary>
     public string? Language { get; set; }
 

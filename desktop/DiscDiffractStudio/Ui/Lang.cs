@@ -90,6 +90,11 @@ public static class Lang
         // a template whose placeholder spans sentences ("正着放。看的时候{0}。" over two sentences) only when the
         // sentences one by one leave more Chinese
         if (HasChinese(result) && Whole(s, 0, loose: true) is { } wide && Cjk.Matches(wide).Count < Cjk.Matches(result).Count) result = wide;
+        if (HasChinese(result))                                                 // a line put together from pieces
+        {
+            string joined = string.Concat(Regex.Split(s, @"(?<=\n)").Where(l => l.Length > 0).Select(LineJoined));
+            if (Cjk.Matches(joined).Count < Cjk.Matches(result).Count) result = joined;
+        }
         result = Tidy(result);
         lock (gate)
         {
@@ -220,6 +225,54 @@ public static class Lang
         return s;
     }
 
+    // a line the code put together from pieces ("…" + "，箭头{0}" + "：…"): the catalogue has each piece, starting with
+    // its mark. The last resort, where the rest leaves Chinese: the line is cut before every comma, colon, semicolon,
+    // list comma and opening bracket and before and after every sentence end, and the longest runs of cuts the catalogue
+    // has whole are taken (dvdgrating/lang.py does the same)
+    static readonly Regex JoinCut = new(@"(?=[，：；、（。！？])|(?<=[。！？])", RegexOptions.Compiled);
+    const string JoinMarks = "，：；、（";
+
+    static string LineJoined(string line)
+    {
+        string core = line.TrimEnd('\n');
+        string std = Whole(line, 0) ?? Sentences(line);
+        if (!HasChinese(std) || core.Length == 0) return std;
+        string j = Joined(core) + line[core.Length..];
+        return Cjk.Matches(j).Count < Cjk.Matches(std).Count ? j : std;
+    }
+
+    static string Joined(string s)
+    {
+        var pieces = JoinCut.Split(s).Where(p => p.Length > 0).ToList();
+        var sb = new StringBuilder();
+        int i = 0;
+        while (i < pieces.Count)
+        {
+            string? en = null;
+            for (int j = pieces.Count - 1; j >= i; j--)
+            {
+                if (i == 0 && j == pieces.Count - 1) continue;                  // the whole line: already tried
+                en = Whole(string.Concat(pieces.Skip(i).Take(j - i + 1)), 1);
+                if (en is not null && !HasChinese(en)) { i = j + 1; break; }   // a template half filled with Chinese is no match
+                en = null;
+            }
+            if (en is null)
+            {
+                string piece = pieces[i++];
+                en = Whole(piece, 1);                                           // (a user's Chinese name in it)
+                if (en is null)
+                {
+                    string mark = JoinMarks.Contains(piece[0]) ? piece[..1] : "";
+                    string body = piece[mark.Length..];
+                    en = mark + (body.Length > 0 ? Whole(body, 1) ?? Sentences(body) : "");
+                }
+            }
+            if (sb.Length > 0 && ".!?".Contains(sb[^1]) && en.Length > 0 && en[0] != ' ' && en[0] != '\n') sb.Append(' ');
+            sb.Append(en);
+        }
+        return sb.ToString();
+    }
+
     static readonly (string Zh, string En)[] Punctuation =
     [
         ("。", ". "), ("，", ", "), ("：", ": "), ("；", "; "), ("！", "! "), ("？", "? "), ("（", " ("), ("）", ") "),
@@ -241,7 +294,7 @@ public static class Lang
     // ---- where texts are shown ------------------------------------------------------------------------------------------
     /// <summary>Every label, button, check box, group and menu of `root` (and what is added to it later) shows its text
     /// translated, now and whenever it changes; combo boxes and list boxes show their items translated. Text boxes and
-    /// number fields are the user's: they are left alone.</summary>
+    /// number fields hold typed input: they are left alone.</summary>
     public static void Attach(Control root)
     {
         if (!English) return;

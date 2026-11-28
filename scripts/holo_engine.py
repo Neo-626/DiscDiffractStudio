@@ -3,8 +3,8 @@ one answer per line on stdout. See dvdgrating/engine.py.
 
     python -u -B scripts/holo_engine.py
     DiscDiffractStudioEngine.exe                                   the packaged engine (scripts/build_engine.py), the same
-    DiscDiffractStudioEngine.exe --verify-disc --iso x.iso --drive G: --out dir    read a burned disc back (scripts/verify_disc.py;
-                                                     the burn steps start the packaged engine this way, burn.py)
+    DiscDiffractStudioEngine.exe --verify-disc --iso x.iso --drive G: --out dir    read a written disc back (scripts/verify_disc.py;
+                                                     burn.py starts the packaged engine this way)
 
 Nothing may leave this script as an unhandled exception: the packaged engine has no console, and PyInstaller would
 show its error dialog on the screen and wait there. The details go to stderr (the window's engine.log) instead.

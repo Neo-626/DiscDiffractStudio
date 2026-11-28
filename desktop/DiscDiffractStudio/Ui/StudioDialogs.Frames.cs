@@ -7,8 +7,8 @@ namespace DiscDiffractStudio.Ui;
 
 public static partial class StudioDialogs
 {
-    /// <summary>自己选帧: the material played and every frame of it on a strip under a time line, the user choosing the
-    /// frames one by one. `allowed`: how many frames the effect takes; `current`: the frames
+    /// <summary>自己选帧: the material played and every frame of it on a strip under a time line, the
+    /// frames chosen one by one. `allowed`: how many frames the effect takes; `current`: the frames
     /// taken now, in their order. Returns the frames chosen, in the order to be used, or null when cancelled.</summary>
     public static async Task<List<int>?> PickFrames(IStudioHost host, JsonNode source, string name, string effect, int[] allowed,
                                                     int turn, bool flip, IReadOnlyList<int> current)
@@ -18,18 +18,27 @@ public static partial class StudioDialogs
         return answer == DialogResult.OK ? dlg.Result : null;
     }
 
-    /// <summary>How many frames an effect takes: 动画 2 to 8, 彩色 2 to its carriers (6, 9 with the wide range; any
+    /// <summary>The most frames a 黑白动画 takes (presets.MAX_FRAMES).</summary>
+    public const int AnimationMost = 255;
+
+    /// <summary>From this many frames on the 黑白动画 is told that its lines show (presets.STRIPES_FROM).</summary>
+    public const int StripesFrom = 65;
+
+    /// <summary>The most frames 无横纹写法 takes (presets.C_WRITE_MAX_VIEWS).</summary>
+    public const int CWriteMost = 64;
+
+    /// <summary>How many frames an effect takes: 动画 2 to 255, 彩色 2 to its carriers (6, 9 with the wide range; any
     /// number in between, as for an animation), at most what the material has; 两帧 2, 单张 1.</summary>
     public static int[] FramesFor(string effect, int total, int colourMost = 6) => effect switch
     {
-        "animation" => Enumerable.Range(2, Math.Max(1, Math.Min(8, total) - 1)).ToArray(),
+        "animation" => Enumerable.Range(2, Math.Max(1, Math.Min(AnimationMost, total) - 1)).ToArray(),
         "color" => Enumerable.Range(2, Math.Max(1, Math.Min(colourMost, total) - 1)).ToArray(),
         "single" => [1],
         _ => [2],
     };
 
     /// <summary>The frames to show chosen when the picker opens for another effect or range: all of `current` when
-    /// their number is allowed, else as many as allowed, spread evenly over them (the user sees them and changes them).</summary>
+    /// their number is allowed, else as many as allowed, spread evenly over them (shown, to be changed in the picker).</summary>
     public static List<int> Preselect(IReadOnlyList<int> current, int[] allowed)
     {
         var now = current.ToList();
@@ -42,11 +51,11 @@ public static partial class StudioDialogs
     /// <summary>The words for what the frames are used for, in the order chosen.</summary>
     internal static string FramesUse(string effect) => effect switch
     {
-        "stereo" => "立体：先选的（时间靠前的）给左眼，后选的给右眼。",
+        "stereo" => "立体：时间靠前的一帧给左眼，靠后的给右眼（勾了“倒着用”就反过来）。",
         "flip" => "黑白两帧切换：俯仰盘面时在这两帧之间换。",
-        "colorflip" => "彩色两帧切换（实验性）：俯仰盘面时在这两帧之间换，两帧都是彩色。",
+        "colorflip" => "彩色两帧切换：俯仰盘面时在这两帧之间换，两帧都是彩色。",
         "animation" => "黑白动画：按时间顺序排，转盘时一帧一帧换过去。",
-        "color" => "彩色动画（实验性）：帧按时间顺序均匀分到各个载波上，每个载波只用它那一帧的一种颜色（红、绿、蓝轮流），每只眼睛看到的是相邻三个载波拼成的彩色图；只选 2 帧时，左右眼各是完整的一帧。",
+        "color" => "彩色动画：按时间顺序排，每帧只用一种颜色，红、绿、蓝轮流，相邻三帧拼成一幅彩色图；画面动得多就有彩色重影。只选 2 帧时，左右眼各是完整的一帧。",
         _ => "单张图：选 1 帧。",
     };
 }
@@ -112,7 +121,7 @@ internal sealed class FramePickerDialog : DialogForm
         stripHost.Controls.Add(stripBar);
         even = DialogLayout.Button("均匀取", EvenOut);
         clear = DialogLayout.Button("全不选", () => { chosen.Clear(); Changed(); });
-        reversed = new DialogCheckBox { Text = "倒着用（从后往前）", Margin = new Padding(10, 9, 0, 0) };
+        reversed = new DialogCheckBox { Text = "倒着用", Margin = new Padding(10, 9, 0, 0) };
         reversed.Checked = current.Count >= 2 && current[0] > current[^1];
         status = new Label { AutoSize = true, Margin = new Padding(12, 10, 0, 0) };
         var tools = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Card };
@@ -249,7 +258,7 @@ internal sealed class FramePickerDialog : DialogForm
         strip.Reveal(pos);
         timeline.Current = f;
         string time = fps > 0 ? $"，{TimeSpan.FromSeconds(f / fps):m\\:ss\\.ff}" : "";
-        position.Text = $"第 {f} 帧（共 {total} 帧{time}）";
+        position.Text = $"第 {f} 帧，共 {total} 帧{time}";
         toggle.Text = chosen.Contains(f) ? "不选这一帧" : "选中这一帧";
         if (!player.Enabled)
         {
@@ -330,7 +339,8 @@ internal sealed class FramePickerDialog : DialogForm
     void EvenOut()
     {
         if (numbers.Length == 0) return;
-        int count = allowed.Contains(chosen.Count) ? chosen.Count : allowed[^1];
+        // nothing usable chosen: as many as the effect takes, at most 8 (动画 takes up to 255; 8 is its default count)
+        int count = allowed.Contains(chosen.Count) ? chosen.Count : Math.Min(allowed[^1], Math.Max(allowed[0], 8));
         int first = chosen.Count >= 2 ? chosen.Min : 0, last = chosen.Count >= 2 ? chosen.Max : total - 1;
         if (last - first + 1 < count) { first = 0; last = total - 1; }
         chosen.Clear();

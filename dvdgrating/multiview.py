@@ -21,11 +21,11 @@ Two ways to share the surface between views:
                       so the byte stream switches far less often.
   "cells"             cell (i, j) belongs to view (i + j) mod N (a checkerboard for two views) and
                       each view is error-diffused on its own cells: lit cells are filled completely.
-                      This is the arrangement other DVD picture tools use.
 
 Carriers. A view's carrier is either a single byte (an int: 0x92, 0xB9, 0x66) or a strings.CarrierGroup,
 a 91-byte string for an arbitrary period (tracks mode only). Internally every payload byte first gets a
-"code": 0..255 is that byte itself, 256 + VARIANTS g + w means "string w of group g of this layout".
+"code": 0..255 is that byte itself, 256 + VARIANTS g + w means "string w of group g of this layout". Codes are
+16 bits for up to 255 string carriers in a layout, 32 bits above (DiscLayout.code_dtype).
 DiscLayout.finish_stream turns codes into bytes: a string starts again at every sync frame and wherever
 a lit stretch begins, and it only begins where the modulator is known to be in state 1 (see strings.py).
 
@@ -74,14 +74,24 @@ _BAYER4 = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]
 CELL_DITHER = ((_BAYER4 + 0.5) / 16 - 0.5) / TURN_LEVELS
 
 
+def xp_of(v):
+    """numpy, or cupy for an array on the graphics card (the same code works on either)."""
+    if type(v).__module__.startswith("cupy"):
+        import cupy
+        return cupy
+    return np
+
+
 def srgb_to_linear(v):
-    v = np.clip(np.asarray(v, dtype=np.float64), 0.0, 1.0)
-    return np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+    xp = xp_of(v)
+    v = xp.clip(xp.asarray(v, dtype=xp.float64), 0.0, 1.0)
+    return xp.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
 
 
 def linear_to_srgb(v):
-    v = np.clip(np.asarray(v, dtype=np.float64), 0.0, 1.0)
-    return np.where(v <= 0.0031308, v * 12.92, 1.055 * v ** (1 / 2.4) - 0.055)
+    xp = xp_of(v)
+    v = xp.clip(xp.asarray(v, dtype=xp.float64), 0.0, 1.0)
+    return xp.where(v <= 0.0031308, v * 12.92, 1.055 * v ** (1 / 2.4) - 0.055)
 
 
 def resample(image, shape):
@@ -169,6 +179,17 @@ class Overlay:
         return self._count / self._cycle.size
 
 
+def with_partners(pictures):
+    """The pictures and, after each, the one that shares its place with it (.partner: the two write complementary
+    cells of one rectangle, see presets.build_object)."""
+    out = []
+    for p in pictures:
+        out.append(p)
+        if getattr(p, "partner", None) is not None:
+            out.append(p.partner)
+    return out
+
+
 @dataclass
 class Picture:
     """One rectangle of the canvas carrying one or more views.
@@ -197,6 +218,16 @@ class Picture:
     mask: np.ndarray = field(default=None, repr=False)
     levels: np.ndarray = field(default=None, repr=False)     # (n_views, ny, nx) float32
     lit_cells: np.ndarray = field(default=None, repr=False)  # (n_views, ny, nx) bool, cells mode only
+    # tracks mode, experimental: the threshold number of view v's turns is moved on by stagger * v. At 0 all views of
+    # one cycle of turns have the same threshold number, so neighbouring views, which an eye sees together, are lit and
+    # dark on the same cycles: lines, coarser the more views there are. Every view keeps its lit share in every cell;
+    # only which of its turns are the lit ones changes.
+    stagger: int = 0
+    # tracks mode, experimental: the threshold number also moves on by track_stagger every track_block_mm along the
+    # track, so that a lit turn is a dash of that length and the dashes of neighbouring blocks lie on other turns (a
+    # lattice instead of lines). 0: off.
+    track_stagger: int = 0
+    track_block_mm: float = 0.1
 
     def __post_init__(self):
         n = len(self.views)
@@ -204,6 +235,18 @@ class Picture:
             raise ValueError("a picture takes at least one view, one carrier each")
         if self.interleave not in ("tracks", "cells", "tone"):
             raise ValueError("interleave is 'tracks', 'cells' or 'tone'")
+        if isinstance(self.stagger, bool) or int(self.stagger) != self.stagger or not 0 <= int(self.stagger) < TURN_LEVELS:
+            raise ValueError(f"stagger is a whole number from 0 to {TURN_LEVELS - 1}")
+        self.stagger = int(self.stagger)
+        if self.stagger and (self.interleave != "tracks" or self.overlays):
+            raise ValueError("stagger needs tracks mode and a picture without overlays")
+        if isinstance(self.track_stagger, bool) or int(self.track_stagger) != self.track_stagger \
+                or not 0 <= int(self.track_stagger) < TURN_LEVELS:
+            raise ValueError(f"track_stagger is a whole number from 0 to {TURN_LEVELS - 1}")
+        self.track_stagger = int(self.track_stagger)
+        self.track_block_mm = float(self.track_block_mm)
+        if self.track_stagger and (self.interleave != "tracks" or self.overlays or not self.track_block_mm > 0):
+            raise ValueError("track_stagger needs tracks mode, a picture without overlays and a block length above 0")
         strings = [isinstance(c, CarrierGroup) for c in self.carriers]
         if self.interleave == "tone":
             t = dict(self.tone or {})
@@ -279,14 +322,26 @@ class Picture:
         c = self.carriers[view]
         return f"{c.period_bits:.2f}T" if isinstance(c, CarrierGroup) else f"0x{int(c):02X}"
 
-    def build(self):
-        """Turn the views into lit shares per cell (and, in cells mode, decide which cells are lit)."""
-        lv = []
-        for v, img in enumerate(self.views):
+    def build(self, release=False):
+        """Turn the views into lit shares per cell (and, in cells mode, decide which cells are lit).
+        release: let go of each view as soon as it is in the levels (the list self.views is emptied in place), so
+        that views and levels are never both whole in memory."""
+        # view by view into one float32 array (the same numbers as stacking the float64 views and narrowing them
+        # all at once, without holding them all in float64)
+        levels = None
+        if release and not isinstance(self.views, list):
+            self.views = list(self.views)
+        for v in range(len(self.views)):
+            img = self.views[v]
+            if release:
+                self.views[v] = None
             t = resample(np.rot90(img, self.rotate) if self.rotate % 4 else img, (self.ny, self.nx))
             t = np.clip(t, 0.0, 1.0) if self.linear else srgb_to_linear(t)
-            lv.append(np.clip(t * self.gains[v], 0.0, 1.0))
-        self.levels = np.stack(lv).astype(np.float32)
+            t = np.clip(t * self.gains[v], 0.0, 1.0)
+            if levels is None:
+                levels = np.empty((len(self.views),) + t.shape, dtype=np.float32)
+            levels[v] = t
+        self.levels = levels
         if self.mask is not None:
             self.levels[:, ~self.mask] = 0.0
         if self.interleave == "cells":
@@ -350,11 +405,23 @@ class Picture:
         v = self._cycle[m]
         return v, (turn // self.cycle_turns) * self._count[v] + self._rank[m]
 
-    def codes_for(self, j, i, turn):
-        """Code (see the module text) for payload bytes lying in cell (j, i) on spiral turn `turn` (all 1-D)."""
+    def track_block(self, r, theta, theta_ref=0.0):
+        """Number of the track_block_mm block along the track a payload byte at (r, theta) lies in, counted from the
+        direction of the picture's middle (where turn_index does not change), so that it runs on across the picture."""
+        a = (np.asarray(theta, dtype=np.float64) - theta_ref - self.azimuth()) / (2 * np.pi)
+        a = a - np.floor(a + 0.5)
+        return np.floor(np.asarray(r, dtype=np.float64) * (2 * np.pi) * a / self.track_block_mm).astype(np.int64)
+
+    def codes_for(self, j, i, turn, block=None):
+        """Code (see the module text) for payload bytes lying in cell (j, i) on spiral turn `turn` (all 1-D); block:
+        their track_block() (needed when track_stagger is on)."""
         n = self.n_views
         if self.interleave == "tracks":
             v, k = self.view_of_turn(turn)
+            if self.stagger:
+                k = k + self.stagger * v
+            if self.track_stagger:
+                k = k + self.track_stagger * block
             lit = self.levels[v, j, i] + CELL_DITHER[j % 4, i % 4] > TURN_THRESHOLD[k % TURN_LEVELS]
         else:
             v = (i + _SKEW[n] * j) % n
@@ -384,7 +451,7 @@ class Picture:
                 if isinstance(c, CarrierGroup) and c.variant is not None:
                     c_ov = np.where(s == w, c_ov + c.variant[jm, im], c_ov)
             out[m] = np.where(t < o, c_ov, np.where(t < o + g, code[m], self.off_byte))
-        return out.astype(np.uint16)
+        return out.astype(np.uint32)
 
     def tone_codes(self, X, Y, j, i):
         """Tone mode: the byte for payload bytes centred at canvas points (X, Y) (mm), lying in cells (j, i).
@@ -413,7 +480,27 @@ class Picture:
         return np.clip(np.floor((x + d) * TURN_LEVELS + 0.5), 0, TURN_LEVELS) / TURN_LEVELS
 
     def area_shares(self):
-        """(n_views, ny, nx): share of each cell's area that carries each view's carrier."""
+        """(n_views, ny, nx): share of each cell's area that carries each view's carrier. Read-only.
+
+        Worked out once and kept for as long as the arrays it comes from are the same objects (an export asks for it
+        once per view in several places; worked out afresh each time, the work would grow with the square of the number
+        of views). Copies and pickles of the picture leave it behind (__getstate__)."""
+        key = (self.levels, self.lit_cells, [(ov.levels, ov.weight) for ov in self.overlays])
+        kept = self.__dict__.get("_shares_kept")
+        if kept is not None and kept[0][0] is key[0] and kept[0][1] is key[1] and len(kept[0][2]) == len(key[2]) \
+                and all(a is c and b is d for (a, b), (c, d) in zip(kept[0][2], key[2])):
+            return kept[1]
+        out = self._area_shares()
+        out.flags.writeable = False
+        self.__dict__["_shares_kept"] = (key, out)
+        return out
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_shares_kept", None)
+        return state
+
+    def _area_shares(self):
         n = self.n_views
         if self.interleave == "tone":                      # a view has its own cells; there, `duty` of the lit fringes
             kx, ky = self.tone["tile"]
@@ -421,6 +508,14 @@ class Picture:
             own = (i % kx) + kx * (j % ky)
             q = self._quantised(self.levels) * self.tone["duty"]
             return np.stack([np.where(own == v, q[v], 0.0) for v in range(n)]).astype(np.float32)
+        if self.interleave == "tracks" and not self.overlays:
+            # view by view (the same numbers; the float64 intermediate of all views at once would be twice the
+            # size of the levels)
+            scale = self._count / self.cycle_turns
+            out = np.empty(self.levels.shape, dtype=np.float32)
+            for v in range(n):
+                out[v] = self._quantised(self.levels[v]) * scale[v]
+            return out
         if self.interleave == "tracks":
             q = self._quantised(self.levels)
             for ov in self.overlays:
@@ -438,15 +533,27 @@ class Picture:
         q = self._quantised(ov.levels) * (ov.weight > 0)[None]
         return (q * (self.turn_share(ov.view) * ov.slot_share())[:, None, None]).astype(np.float32)
 
+    def area_share(self, view):
+        """area_shares()[view] alone: worked out for that view only where it can be (tracks, no overlay), so that
+        going through the views one by one never holds all of them (the same numbers)."""
+        kept = self.__dict__.get("_shares_kept")
+        if kept is not None and kept[0][0] is self.levels:
+            return self.area_shares()[view]
+        if self.interleave == "tracks" and not self.overlays:
+            out = np.empty(self.levels.shape[1:], dtype=np.float32)
+            out[...] = self._quantised(self.levels[view]) * (self._count / self.cycle_turns)[view]
+            return out
+        return self.area_shares()[view]
+
     def lit_share(self, view):
         """Mean lit share of the view (1 = every cell fully lit for that view), over the picture's own cells."""
         if self.interleave == "tracks":
-            share = self.area_shares()[view]
+            share = self.area_share(view)
             share = share[self.mask] if self.mask is not None else share
             return float(share.mean() / self.turn_share(view))
         if self.interleave == "tone":
-            return float(self.area_shares()[view].mean() * self.n_views / self.tone["duty"])
-        return float(self.area_shares()[view].mean() * self.n_views)
+            return float(self.area_share(view).mean() * self.n_views / self.tone["duty"])
+        return float(self.area_share(view).mean() * self.n_views)
 
 
 def _prev_is_payload():
@@ -493,8 +600,11 @@ class DiscLayout:
                     codes[index] = STRING_CODE + VARIANTS * len(self.groups)
                     self.groups.append(c)
                     self.string_views.append(owner)
-        if STRING_CODE + VARIANTS * len(self.groups) > 1 << 16:
-            raise ValueError(f"a layout takes at most {((1 << 16) - STRING_CODE) // VARIANTS} string carriers")
+        # codes fit 16 bits up to 255 string carriers; a layout with more works with 32-bit codes (the codes are never
+        # written anywhere: the bytes are the same either way)
+        self.code_dtype = np.uint16 if STRING_CODE + VARIANTS * len(self.groups) <= 1 << 16 else np.uint32
+        if STRING_CODE + VARIANTS * len(self.groups) > 1 << 31:
+            raise ValueError(f"a layout takes at most {((1 << 31) - STRING_CODE) // VARIANTS} string carriers")
         if self.groups:
             if self.off_byte != FILLER:
                 raise ValueError(f"string carriers need 0x{FILLER:02X} as the background byte")
@@ -599,10 +709,10 @@ class DiscLayout:
         return r * np.sin(phi), r * np.cos(phi)
 
     def codes_at(self, r, theta):
-        """Code (uint16, see the module text) for payload bytes centred at radius r and unwrapped spiral angle theta."""
+        """Code (code_dtype, see the module text) for payload bytes centred at radius r and unwrapped spiral angle theta."""
         r, theta = np.broadcast_arrays(np.asarray(r, dtype=np.float64), np.asarray(theta, dtype=np.float64))
         X, Y = self.canvas_xy(r, theta)
-        q = np.full(r.shape, self.off_byte, dtype=np.uint16)
+        q = np.full(r.shape, self.off_byte, dtype=self.code_dtype)
         for p in self.pictures:
             inside = p.contains(X, Y)
             if inside.any():                               # cells are worked out for the points inside only
@@ -610,7 +720,8 @@ class DiscLayout:
                 if p.interleave == "tone":
                     q[inside] = p.tone_codes(X[inside], Y[inside], j, i)
                 else:
-                    q[inside] = p.codes_for(j, i, p.turn_index(theta[inside], self.theta_ref))
+                    block = p.track_block(r[inside], theta[inside], self.theta_ref) if p.track_stagger else None
+                    q[inside] = p.codes_for(j, i, p.turn_index(theta[inside], self.theta_ref), block)
         return q
 
     def bytes_at(self, r, theta):
@@ -641,6 +752,9 @@ class DiscLayout:
                               "cells": [p.nx, p.ny], "carriers": [carrier(c) for c in p.carriers],
                               "gains": [float(g) for g in p.gains], "off_byte": int(p.off_byte),
                               "interleave": p.interleave, "turn_counts": list(p.turn_counts), "rotate": int(p.rotate),
+                              **({"stagger": int(p.stagger)} if p.stagger else {}),
+                              **({"track_stagger": int(p.track_stagger), "track_block_mm": float(p.track_block_mm)}
+                                 if p.track_stagger else {}),
                               **({"masked_share": float(p.mask.mean())} if p.mask is not None else {}),
                               **({"tone": {"u": [list(u) for u in p.tone["u"]], "tile": list(p.tone["tile"]),
                                            "nm": p.tone["nm"], "duty": p.tone["duty"]}} if p.interleave == "tone" else {}),
@@ -662,7 +776,13 @@ class DiscLayout:
                 for s, c in enumerate(ov.carriers):
                     if isinstance(c, CarrierGroup) and c.variant is not None:
                         arrays[f"ov_variant_{n}_{o}_{s}"] = c.variant.astype(np.uint8)
-        np.savez_compressed(path, **arrays)
+        # what np.savez_compressed writes, with zlib's fastest level (np.load reads either)
+        import zipfile
+        from numpy.lib import format as npformat
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as zf:
+            for name, a in arrays.items():
+                with zf.open(name + ".npy", "w", force_zip64=True) as f:
+                    npformat.write_array(f, np.asanyarray(a), allow_pickle=False)
 
 
 def sibling(json_path, suffix):
@@ -690,7 +810,9 @@ def load_layout(json_path):
         turns = d.get("turn_counts") if d["interleave"] == "tracks" else None
         p = Picture(d["name"], tuple(d["center_mm"]), tuple(d["size_mm"]), [None] * len(carr),
                     carr, tuple(d["gains"]), d["cell_mm"], True, d["off_byte"], d["interleave"],
-                    turns, overlays=overlays, tone=d.get("tone"), mask=cells[f"mask_{n}"] if f"mask_{n}" in cells else None)
+                    turns, overlays=overlays, tone=d.get("tone"), mask=cells[f"mask_{n}"] if f"mask_{n}" in cells else None,
+                    stagger=int(d.get("stagger", 0)), track_stagger=int(d.get("track_stagger", 0)),
+                    track_block_mm=float(d.get("track_block_mm", 0.1)))
         p.levels = cells[f"levels_{n}"]
         p.lit_cells = cells[f"lit_{n}"] if f"lit_{n}" in cells else None
         pictures.append(p)
@@ -761,7 +883,7 @@ class BlockMapper:
         sl = self.slices(lba0)
         if not sl:
             return None
-        q = np.full(self.rel.size, self.layout.off_byte, dtype=np.uint16 if self.layout.groups else np.uint8)
+        q = np.full(self.rel.size, self.layout.off_byte, dtype=self.layout.code_dtype if self.layout.groups else np.uint8)
         for ia, ib in sl:
             q[ia:ib] = self.layout.codes_at(*self.spiral.locate(self.arcs(lba0, ia, ib)))
         return q.reshape(16, dc.PAYLOAD_BYTES)
@@ -786,6 +908,20 @@ def last_sector(layout, spiral, margin_mm=0.3):
 
 
 ISO_BATCH_BLOCKS = 64                 # ECC blocks per task of a worker process: 2 MiB of image
+
+
+def per_cell_bytes(layout):
+    """Bytes of the per-cell arrays a worker process gets with the layout (levels, variant maps, overlays)."""
+    total = 0
+    for p in layout.pictures:
+        total += p.levels.nbytes if p.levels is not None else 0
+        total += p.lit_cells.nbytes if p.lit_cells is not None else 0
+        for c in p.all_carriers():
+            if isinstance(c, CarrierGroup) and c.variant is not None:
+                total += c.variant.nbytes
+        for ov in p.overlays:
+            total += ov.levels.nbytes + ov.weight.nbytes
+    return total
 
 
 def for_workers(layout):
@@ -838,19 +974,42 @@ def _iso_worker_batch(span):
     return iso_batch(_WORKER["mapper"], _WORKER["plain"], *span)
 
 
-def write_iso(path, layout, spiral, total_sectors=None, progress=None, jobs=1):
+def write_iso(path, layout, spiral, total_sectors=None, progress=None, jobs=1, gpu=None):
     """Write the image: user bytes = wanted byte XOR scrambler mask, ECC block by ECC block.
 
     jobs: 1 = this process alone; more = that many worker processes work out batches of blocks and this
-    process writes them in order (0 = automatic, see parallel.py). The file and the statistics are the same.
-    Returns statistics {"sectors", "blocks", "blocks_with_picture", "byte_counts"}."""
+    process writes them in order (0 = automatic, see parallel.py), and no more than fit into memory with a copy
+    of the layout each. gpu: a gpu.GpuLayout of this layout (see gpu.py): this process alone, the codes of the
+    bytes worked out on the graphics card. The file and the statistics are the same either way.
+    Returns statistics {"sectors", "blocks", "blocks_with_picture", "byte_counts"} (and "gpu": true)."""
     from . import parallel
     preset = spiral.preset
     total = last_sector(layout, spiral) if total_sectors is None else total_sectors
     n_blocks = total // 16
-    jobs = parallel.resolve_jobs(jobs)
     counts = np.zeros(256, dtype=np.int64)
     busy = 0
+    if gpu is not None:
+        plain = _plain_blocks(layout)
+        with open(path, "wb") as f:
+            for first, stop, blocks in gpu.batches(spiral, 0, n_blocks):
+                for b in range(first, stop):
+                    lba0 = b * 16
+                    k = ((lba0 + preset.psn_offset) >> 4) & 0xF
+                    q = blocks.get(b)
+                    if q is None:
+                        f.write(plain[k])
+                        counts[layout.off_byte] += 16 * dc.PAYLOAD_BYTES
+                    else:
+                        busy += 1
+                        counts += np.bincount(q.ravel(), minlength=256)
+                        f.write((q ^ dc.SCRAMBLER_MASKS[k][None, :]).tobytes())
+                if progress is not None:
+                    progress(stop, n_blocks)
+        return {"sectors": int(total), "blocks": int(n_blocks), "blocks_with_picture": int(busy),
+                "byte_counts": {f"0x{v:02X}": int(c) for v, c in enumerate(counts) if c}, "gpu": True}
+    jobs = parallel.resolve_jobs(jobs)
+    if jobs > 1:
+        jobs = parallel.jobs_for_memory(jobs, per_cell_bytes(layout))
     if jobs > 1:
         tasks = parallel.batches(n_blocks, ISO_BATCH_BLOCKS)
         with open(path, "wb") as f, parallel.worker_pool(jobs, _iso_worker_init, (for_workers(layout), spiral)) as pool:

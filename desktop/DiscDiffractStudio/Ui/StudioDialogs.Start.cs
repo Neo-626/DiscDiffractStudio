@@ -7,8 +7,9 @@ namespace DiscDiffractStudio.Ui;
 
 public static partial class StudioDialogs
 {
-    /// <summary>What the start window decided: a calibration to begin a new project with, or a project to open.</summary>
-    public sealed record StartChoice(JsonObject? Calibration, string? OpenPath);
+    /// <summary>What the start window decided: a calibration to begin a new project with, or a project to open.
+    /// Which: which calibration made in DiscImageStudio the numbers are, in words (for the status bar).</summary>
+    public sealed record StartChoice(JsonObject? Calibration, string? OpenPath, string? Which = null);
 
     /// <summary>The start window: nothing can be done before a
     /// calibration made in DiscImageStudio is chosen (its .discproj), its six numbers looked at and confirmed; or an
@@ -17,7 +18,7 @@ public static partial class StudioDialogs
     {
         using var dlg = new StartDialog(host, change: false);
         var answer = await DialogServices.Show(dlg, host.Window);
-        return answer == DialogResult.OK ? new StartChoice(dlg.Calibration, dlg.OpenPath) : null;
+        return answer == DialogResult.OK ? new StartChoice(dlg.Calibration, dlg.OpenPath, dlg.Which) : null;
     }
 
     /// <summary>DIS 标定…: another DiscImageStudio calibration for this project (its numbers are written into it; one
@@ -32,7 +33,9 @@ public static partial class StudioDialogs
         {
             var r = await EngineCalls.Call(host, "set_calibration", new JsonObject { ["choice"] = cal.DeepClone() }) as JsonObject;
             if (r?["project"] is not JsonObject project) throw new EngineError("引擎没有交回改好的工程。");
-            host.ApplyProject(project, $"标定改成了 {dlg.FileName}。Ctrl+Z 撤销。", host.Selected);
+            // the file's name and which calibration its numbers are (a file can hold another calibration's numbers)
+            host.ApplyProject(project, dlg.Which is { Length: > 0 } which ? $"标定改成了 {dlg.FileName}：{which}。Ctrl+Z 撤销。"
+                                                                          : $"标定改成了 {dlg.FileName}。Ctrl+Z 撤销。", host.Selected);
         }
         catch (EngineError e)
         {
@@ -61,22 +64,24 @@ internal sealed class StartDialog : DialogForm
     public JsonObject? Calibration { get; private set; }
     public string? OpenPath { get; private set; }
     public string FileName { get; private set; } = "";
+    internal bool Stale { get; private set; }
+    public string? Which { get; private set; }             // which DIS calibration the numbers are, in words
 
     public StartDialog(IStudioHost host, bool change) : base(change ? "DIS 标定" : MainForm.EnglishName, 700, 660)
     {
         this.host = host;
         this.change = change;
         var body = new DialogStack();
-        body.Controls.Add(DialogLayout.Title(change ? "换一份 DiscImageStudio（DIS）的标定" : "先在 DiscImageStudio（DIS）里标定 DVD 的几何"));
+        body.Controls.Add(DialogLayout.Title(change ? "换一份 DiscImageStudio 的标定" : "先在 DiscImageStudio 里标定 DVD 的几何"));
         body.Controls.Add(DialogLayout.Plain("1. 用你要刻的同一种盘，在 DIS 里做完边界标定和精细标定。\n"
                                              + "2. 把最终参数用到一个 DVD 绘图工程上，按 Ctrl+S 保存。\n"
                                              + "3. 在下面导入这个工程，例如 MyDVDCalibration.discproj。", bottom: 8));
-        var need = DialogLayout.Plain("需要的文件：.discproj 绘图工程\nDIS 默认文件夹：文档 → DiscImageStudio Projects", bottom: 8);
+        var need = DialogLayout.Plain("需要的文件：DIS 标定文件（.discproj）\nDIS 默认文件夹：文档 → DiscImageStudio Projects", bottom: 8);
         need.Font = DialogLayout.HeadFont;
         body.Controls.Add(need);
 
         var links = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 8), BackColor = Theme.Card };
-        var home = new LinkLabel { Text = "打开 DIS 项目和标定教程", AutoSize = true, Margin = new Padding(0, 2, 24, 2) };
+        var home = new LinkLabel { Text = "打开 DIS 主页和标定教程", AutoSize = true, Margin = new Padding(0, 2, 24, 2) };
         home.LinkClicked += (_, _) => { try { DialogServices.OpenInShell(DisHome); } catch (Exception) { } };
         links.Controls.Add(home);
         if (!change)
@@ -87,15 +92,21 @@ internal sealed class StartDialog : DialogForm
         }
         body.Controls.Add(links);
 
-        pick = DialogLayout.Button("选择 DIS 标定工程（.discproj）…", () => DialogLayout.RunAsync(this, Pick));
+        pick = DialogLayout.Button("选择 DIS 标定文件…", () => DialogLayout.RunAsync(this, Pick));
         pick.Margin = new Padding(0, 2, 0, 6);
         body.Controls.Add(pick);
-        note = DialogLayout.Muted("选一个 DIS 工程，导入它的标定后开始设计。", bottom: 8);
+        note = DialogLayout.Muted("", bottom: 8);               // later: 正在读标定 / 已读入 / what went wrong
         body.Controls.Add(note);
 
-        string[] captions = ["内径 / mm", "外径 / mm", "扇区数（每扇区 2048 字节）", "轨距一次系数", "轨距二次系数", "轨距三次系数"];
+        string[] captions = ["内径 / mm", "外径 / mm", "扇区数", "轨距一次系数", "轨距二次系数", "轨距三次系数"];
         fields = captions.Select(_ => new TextBox { ReadOnly = true, Width = 300, TabStop = false }).ToArray();
-        for (int i = 0; i < captions.Length; i++) body.Controls.Add(DialogLayout.Field(captions[i], fields[i], CaptionWidth));
+        // the calibration's numbers are read and kept, not shown (nothing to act on; the file's name is shown)
+        for (int i = 0; i < captions.Length; i++)
+        {
+            var field = DialogLayout.Field(captions[i], fields[i], CaptionWidth);
+            field.Visible = false;
+            body.Controls.Add(field);
+        }
 
         confirm = new CheckBox
         {
@@ -119,13 +130,15 @@ internal sealed class StartDialog : DialogForm
     internal CheckBox Confirm => confirm;
     internal Button OkButton => ok;
     internal string NoteText => note.Text;
+    internal Color NoteForeColor => note.ForeColor;
+    internal Label NoteLabel => note;
     internal IReadOnlyList<TextBox> Fields => fields;
 
     void UpdateOk() => ok.Enabled = !busy && Calibration is not null && confirm.Checked;
 
     async Task Pick()
     {
-        using var dlg = new OpenFileDialog { Title = "选择 DIS 标定工程", Filter = "DiscImageStudio 工程 (*.discproj)|*.discproj", CheckFileExists = true };
+        using var dlg = new OpenFileDialog { Title = "选择 DIS 标定文件", Filter = "DIS 标定文件 (*.discproj)|*.discproj", CheckFileExists = true };
         string docs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "DiscImageStudio Projects");
         string? start = new[] { lastFolder, docs }.FirstOrDefault(d => d is not null && Directory.Exists(d));
         if (start is not null) dlg.InitialDirectory = start;
@@ -139,6 +152,8 @@ internal sealed class StartDialog : DialogForm
     {
         busy = true;
         Calibration = null;
+        Stale = false;
+        Which = null;
         confirm.Checked = false;
         confirm.Enabled = false;
         foreach (var f in fields) f.Text = "";
@@ -159,8 +174,16 @@ internal sealed class StartDialog : DialogForm
             fields[3].Text = Py.Repr(D("pitch_linear"));
             fields[4].Text = Py.Repr(D("pitch_quadratic"));
             fields[5].Text = Py.Repr(D("pitch_cubic"));
-            note.ForeColor = Theme.SectionText;
-            note.Text = $"已读入 {FileName}（修改于 {Reply.S(r["modified"])}）。核对下面的数，再勾选确认。";
+            // which DiscImageStudio calibration the numbers are, red when DIS has a newer different one
+            bool stale = Reply.B(r["stale"]);
+            var said = new List<string> { $"已读入 {FileName}，修改于 {Reply.S(r["modified"])}。" };
+            said.AddRange(Reply.Strings(r["notes"]));
+            Which = Reply.Strings(r["notes"]).FirstOrDefault();
+            said.Add(stale ? "要用最新的那次标定：在 DIS 里把它用到这个工程上，按 Ctrl+S 保存，再重新选这个文件。"
+                           : "无误就勾选下面一项。");
+            note.ForeColor = stale ? DialogLayout.Bad : Theme.SectionText;
+            note.Text = string.Join("\n", said);
+            Stale = stale;
             confirm.Enabled = true;
         }
         catch (Exception e) when (e is EngineError or ObjectDisposedException or InvalidOperationException)

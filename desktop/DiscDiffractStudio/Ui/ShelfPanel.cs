@@ -30,7 +30,7 @@ public sealed class ShelfPanel : UserControl
     /// <summary>Double-click, 放到盘上, Enter, or dragged onto the disc (the point in mm, hub at 0, y up).</summary>
     public event Action<MaterialRef, PointF?>? PlaceRequested;
 
-    /// <summary>Project files (*.ddstudio.json, *.holo.json) dropped on the shelf; the window opens them (added to the shared interface).</summary>
+    /// <summary>Project files (*.ddstudio.json, *.holo.json) dropped on the shelf; the window opens them.</summary>
     public event Action<string>? OpenRequested;
 
     sealed class Item(MaterialRef m)
@@ -196,7 +196,7 @@ public sealed class ShelfPanel : UserControl
         else if (!quiet)
         {
             Note($"素材架上有 {items.Count} 件素材。");
-            host.SetStatus($"素材架上现在有 {items.Count} 件素材。拖到盘面上放置，或双击放到空位。");
+            host.SetStatus($"素材架上现在有 {items.Count} 件素材。");
         }
         return got;
     }
@@ -365,15 +365,15 @@ public sealed class ShelfPanel : UserControl
 
     // ---- the buttons ---------------------------------------------------------------------------------------
     /// <summary>导入素材…: the one way to choose files for the shelf (its button, the toolbar, the 文件 menu and the
-    /// canvas's right-click menu all come here: two buttons doing the same would look like two different
-    /// things).</summary>
+    /// canvas's right-click menu all come here).</summary>
     public void ImportFiles()
     {
         using var dlg = new OpenFileDialog
         {
             Title = "导入素材", Multiselect = true, CheckFileExists = true,
-            Filter = "全部素材|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.gif;*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.webm;*.wmv;*.mpg;*.mpeg;*.flv;*.npy"
-                     + "|图片|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.gif|视频|*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.webm;*.wmv;*.mpg;*.mpeg;*.flv|所有文件|*.*",
+            Filter = "全部素材|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.gif;*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.webm;*.wmv;*.mpg;*.mpeg;*.flv;*.npy;*.glb;*.gltf;*.vrm"
+                     + "|图片|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.webp;*.gif|视频|*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.webm;*.wmv;*.mpg;*.mpeg;*.flv"
+                     + "|3D 模型|*.glb;*.gltf;*.vrm|所有文件|*.*",
         };
         if (GetLastFolder() is { } last && Directory.Exists(last)) dlg.InitialDirectory = last;
         if (DialogServices.Pick(dlg, FindForm()) != DialogResult.OK || dlg.FileNames.Length == 0) return;
@@ -382,14 +382,14 @@ public sealed class ShelfPanel : UserControl
         bool together = false;
         bool allStills = paths.All(p => MaterialText.ImageExt.Contains(Path.GetExtension(p).ToLowerInvariant()) && !p.EndsWith(".gif", StringComparison.OrdinalIgnoreCase));
         if (allStills && paths.Length > 1)
-            together = DialogServices.Ask(FindForm(), $"这 {paths.Length} 张图片要作为一段序列（同一个对象的各帧）吗？\n\n选“否”就各自作为一张图片。",
+            together = DialogServices.Ask(FindForm(), $"这 {paths.Length} 张图片要作为同一个对象的各帧吗？\n\n选“否”就各自作为一张图片。",
                                           "导入素材", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
         _ = AddFilesAsync(paths, together);
     }
 
     void ChooseFolder()
     {
-        using var dlg = new FolderBrowserDialog { Description = "选择一个放图片序列（动画的各帧）的文件夹", UseDescriptionForTitle = true, ShowNewFolderButton = false };
+        using var dlg = new FolderBrowserDialog { Description = "选择一个放动画各帧图片的文件夹", UseDescriptionForTitle = true, ShowNewFolderButton = false };
         if (GetLastFolder() is { } last && Directory.Exists(last)) dlg.InitialDirectory = last;
         if (DialogServices.Pick(dlg, FindForm()) != DialogResult.OK || string.IsNullOrEmpty(dlg.SelectedPath)) return;
         SetLastFolder(dlg.SelectedPath);
@@ -411,9 +411,7 @@ public sealed class ShelfPanel : UserControl
     {
         var sel = list.SelectedIndices.Cast<int>().OrderBy(i => i).ToList();
         if (sel.Count == 0) return;
-        var names = sel.Select(i => items[i].M.Name).ToList();
-        string text = "从素材架上移出：\n" + string.Join("\n", names.Take(8)) + (names.Count > 8 ? "\n……" : "") + "\n\n已经放到盘上的对象不受影响。";
-        if (DialogServices.Ask(FindForm(), text, "移出素材", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        // no question first: the objects on the disc keep their files, and a material is imported again in a click
         list.BeginUpdate();
         try
         {
@@ -428,7 +426,7 @@ public sealed class ShelfPanel : UserControl
         finally { list.EndUpdate(); }
         ShowEmpty();
         Note($"移出了 {sel.Count} 件素材。");
-        host.SetStatus($"从素材架上移出了 {sel.Count} 件素材（盘上的对象不受影响）。");
+        host.SetStatus($"从素材架上移出了 {sel.Count} 件素材。");
     }
 
     internal void Dropped(string[] files)
@@ -438,7 +436,7 @@ public sealed class ShelfPanel : UserControl
         if (projects.Count > 0)
         {
             if (OpenRequested is not null) OpenRequested(projects[0]);
-            else host.SetStatus("工程文件要用“文件 → 打开”打开。");
+            else host.SetStatus("工程文件要用“打开”打开。");
         }
         if (rest.Count > 0) _ = AddFilesAsync(rest, false);
     }
@@ -475,7 +473,7 @@ public sealed class ShelfPanel : UserControl
         }
         list.GiveFeedback += Feedback;
         list.QueryContinueDrag += Query;
-        host.SetStatus("松开鼠标，把素材放到盘面上的这个位置（Esc 不放）。");
+        host.SetStatus("松开鼠标，把素材放到盘面上的这个位置；按 Esc 不放。");
         try { list.DoDragDrop(new DataObject(DragFormat, it.M.Name), DragDropEffects.Copy); }
         finally
         {
@@ -483,7 +481,7 @@ public sealed class ShelfPanel : UserControl
             list.QueryContinueDrag -= Query;
         }
         if (!escaped && DiscPointUnderCursor() is PointF at) PlaceRequested?.Invoke(it.M, at);
-        else host.SetStatus(escaped ? "没有放。" : "要放到盘上：把素材拖到盘面上再松开，或者双击它。");
+        else host.SetStatus(escaped ? "没有放。" : "没有放到盘面上。");
     }
 
     // ---- small things ----------------------------------------------------------------------------------------
@@ -495,7 +493,7 @@ public sealed class ShelfPanel : UserControl
 
     void ShowReading()
     {
-        if (reading > 0) Note($"正在读取素材……（还有 {reading} 件）");
+        if (reading > 0) Note($"正在读取素材，还有 {reading} 件……");
         else if (note.Text.StartsWith("正在读取", StringComparison.Ordinal)) Note("");
         ShowEmpty();
     }

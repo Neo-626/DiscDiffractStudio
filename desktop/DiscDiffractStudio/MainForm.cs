@@ -14,7 +14,7 @@ public sealed partial class MainForm : Form, IStudioHost
     /// <summary>The program's name, the same in both languages.</summary>
     public static string AppName => EnglishName;
     public const string EnglishName = "Disc Diffraction Studio";
-    public const string Version = "0.9.5";
+    public const string Version = "1.0.0";
     /// <summary>Where the source is published (GPL-3.0-or-later).</summary>
     public const string Homepage = "https://github.com/Neo-626/DiscDiffractStudio";
 
@@ -38,7 +38,7 @@ public sealed partial class MainForm : Form, IStudioHost
     readonly StudioSettings settings;
     HoloDocument doc;
     string? ringFor;
-    bool loading;                                       // filling the panels: their events are not the user's
+    bool loading;                                       // filling the panels: their events are not input
     bool syncingList;
     DateTime lastPanelUpdate;
 
@@ -59,7 +59,7 @@ public sealed partial class MainForm : Form, IStudioHost
         engine.BusyChanged += () => { try { if (IsHandleCreated && !IsDisposed) BeginInvoke(ShowEngineBusy); } catch (Exception) { } };
         doc = HoloDocument.CreateNew(NewProjectPath());
 
-        canvas = new DiscCanvas(pictures) { LevelOf = k => levels.TryGetValue(k, out var l) ? l : null, CanTurn = CanTurnPicture };
+        canvas = new DiscCanvas(pictures) { LevelOf = k => levels.TryGetValue(k, out var l) ? l : null, CanTurn = CanTurnPicture, TurnWhyNot = TurnWhyNot };
         canvas.SelectionChanged += _ => SelectionMoved();
         canvas.FrameCommitted += (k, f, mode) => _ = EditPlace(k, f, mode);
         canvas.Dragging += OnDragging;
@@ -68,7 +68,7 @@ public sealed partial class MainForm : Form, IStudioHost
         canvas.ContextRequested += ShowContextMenu;
         canvas.DoubleClicked += k => StartCrop(k);
         canvas.CropEnded += keep => _ = FinishCrop(keep);
-        canvas.CropDragging += f => Status($"裁剪后 {Py.Fixed(f.W, 1)} × {Py.Fixed(f.H, 1)} mm。拖边或角改大小，拖中间移动；Enter 或双击完成，Esc 取消。");
+        canvas.CropDragging += f => Status($"裁剪后 {Py.Fixed(f.W, 1)} × {Py.Fixed(f.H, 1)} mm。");
         canvas.DragCancelled += () => { Status("拖动取消了，图回到原处。"); RefreshInspector(); };
         canvas.Hint += h => { if (h is not null) Status(h); };
         canvas.Problem += Fault;
@@ -95,12 +95,12 @@ public sealed partial class MainForm : Form, IStudioHost
         redoItem = Item("重做", Keys.None, () => _ = Redo(), "Ctrl+Y");
         duplicateItem = Item("复制一份", Keys.None, () => _ = Duplicate(), "Ctrl+D");
         deleteItem = Item("删除", Keys.None, () => _ = DeleteSelected(), "Delete");
-        upItem = Item("上移（列表里往前）", Keys.None, () => _ = MoveOrder(-1));
-        downItem = Item("下移（列表里往后）", Keys.None, () => _ = MoveOrder(1));
-        turnItem = Item("画面转 90°（箭头不动）", Keys.None, () => { if (Selected is int k) _ = TurnPicture(k, 90); });
+        upItem = Item("上移", Keys.None, () => _ = MoveOrder(-1));
+        downItem = Item("下移", Keys.None, () => _ = MoveOrder(1));
+        turnItem = Item("画面转 90°", Keys.None, () => { if (Selected is int k) _ = TurnPicture(k, 90); });
         cropItem = Item("裁剪…", Keys.None, () => { if (Selected is int k) StartCrop(k); });
         uncropItem = Item("恢复整张图", Keys.None, () => _ = ClearCrop());
-        aspectItem = Item("按原图比例", Keys.None, () => _ = ResetAspect());
+        aspectItem = Item("原图比例", Keys.None, () => _ = ResetAspect());
         edit.DropDownItems.AddRange([undoItem, redoItem, new ToolStripSeparator(), duplicateItem, deleteItem, upItem, downItem,
                                      new ToolStripSeparator(), turnItem, cropItem, uncropItem, aspectItem]);
         var view = new ToolStripMenuItem("视图");
@@ -116,18 +116,18 @@ public sealed partial class MainForm : Form, IStudioHost
 
         // ---- the row of buttons
         var toolbar = new WrappingFlowPanel { Dock = DockStyle.Top, BackColor = Theme.Card, Padding = new Padding(10, 6, 8, 6), MinimumSize = new Size(0, 48) };
-        undoButton = LayoutUi.Button("撤销", () => _ = Undo(), "撤销上一步（Ctrl+Z）", tips);
-        redoButton = LayoutUi.Button("重做", () => _ = Redo(), "重做（Ctrl+Y）", tips);
-        toolbar.Controls.Add(LayoutUi.Button("打开", () => _ = OpenDialog(), "打开一个工程（Ctrl+O）", tips));
-        toolbar.Controls.Add(LayoutUi.Button("保存", () => Save(), "保存工程（Ctrl+S）", tips));
+        undoButton = LayoutUi.Button("撤销", () => _ = Undo(), "Ctrl+Z 撤销上一步", tips);
+        redoButton = LayoutUi.Button("重做", () => _ = Redo(), "Ctrl+Y 重做", tips);
+        toolbar.Controls.Add(LayoutUi.Button("打开", () => _ = OpenDialog(), "Ctrl+O 打开一个工程", tips));
+        toolbar.Controls.Add(LayoutUi.Button("保存", () => Save(), "Ctrl+S 保存工程", tips));
         toolbar.Controls.Add(LayoutUi.Button("导入素材…", ImportMaterial, "把图片、图片序列、视频或动图放进左边的素材架", tips));
         toolbar.Controls.Add(undoButton);
         toolbar.Controls.Add(redoButton);
-        toolbar.Controls.Add(LayoutUi.Button("整盘", canvas.FitDisc, "缩放到看得见整张盘（Ctrl+0）", tips));
-        toolbar.Controls.Add(LayoutUi.Button("DIS 标定…", () => StudioDialogs.Calibration(this), "换一份 DiscImageStudio 的标定（.discproj）", tips));
+        toolbar.Controls.Add(LayoutUi.Button("整盘", canvas.FitDisc, "Ctrl+0 缩放到看得见整张盘", tips));
+        toolbar.Controls.Add(LayoutUi.Button("DIS 标定…", () => StudioDialogs.Calibration(this), "换一份 DiscImageStudio 的 .discproj 标定", tips));
         var burn = new PrimaryButton { Text = "刻录光盘…", AutoSize = false, Size = new Size(104, 32), MinimumSize = new Size(104, 32), Margin = new Padding(8, 0, 4, 2) };
         burn.Click += (_, _) => LayoutUi.Run(this, () => StudioDialogs.Burn(this));
-        tips.SetToolTip(burn, Lang.T("生成 ISO → 检查光驱 → 勾确认 → 只刻一次 → 自动回读"));
+        tips.SetToolTip(burn, Lang.T("勾确认 → 点“刻录光盘”：生成 ISO（已有就沿用）→ 检查光驱 → 只刻一次 → 自动回读"));
         toolbar.Controls.Add(burn);
 
         // ---- left: the shelf above, the objects below
@@ -162,17 +162,17 @@ public sealed partial class MainForm : Form, IStudioHost
             SelectionMoved();
         };
         var listButtons = new WrappingFlowPanel { Dock = DockStyle.Bottom, BackColor = Theme.Card, Padding = new Padding(0, 6, 0, 0) };
-        listButtons.Controls.Add(LayoutUi.Button("上移", () => _ = MoveOrder(-1), "在列表里往前挪一位（画在下面）", tips));
-        listButtons.Controls.Add(LayoutUi.Button("下移", () => _ = MoveOrder(1), "在列表里往后挪一位（画在上面）", tips));
-        listButtons.Controls.Add(LayoutUi.Button("复制一份", () => _ = Duplicate(), "复制选中的对象，放在它右下 4 mm（Ctrl+D）", tips));
-        listButtons.Controls.Add(LayoutUi.Button("删除", () => _ = DeleteSelected(), "删掉选中的对象（Delete；Ctrl+Z 可以撤销）", tips));
+        listButtons.Controls.Add(LayoutUi.Button("上移", () => _ = MoveOrder(-1), "在列表里往前挪一位，画在下面", tips));
+        listButtons.Controls.Add(LayoutUi.Button("下移", () => _ = MoveOrder(1), "在列表里往后挪一位，画在上面", tips));
+        listButtons.Controls.Add(LayoutUi.Button("复制一份", () => _ = Duplicate(), "Ctrl+D 复制选中的对象，放在它右下 4 mm", tips));
+        listButtons.Controls.Add(LayoutUi.Button("删除", () => _ = DeleteSelected(), "Delete 键删掉选中的对象，Ctrl+Z 可以撤销", tips));
         objects.Controls.Add(list);
         objects.Controls.Add(listButtons);
         objects.Controls.Add(objectsTitle);
         leftSplit = new SplitContainer { Orientation = Orientation.Horizontal, FixedPanel = FixedPanel.Panel1, BackColor = Theme.Window, TabStop = false, Dock = DockStyle.Fill };
         leftSplit.Panel1.Controls.Add(shelf);
         leftSplit.Panel2.Controls.Add(objects);
-        // remembered only when the user moves the splitter: a SplitterMoved also comes when the window is resized,
+        // remembered only when the splitter is dragged: a SplitterMoved also comes when the window is resized,
         // which would otherwise keep the size of a small screen for good
         bool leftDrag = false;
         leftSplit.SplitterMoving += (_, _) => leftDrag = true;
@@ -223,6 +223,9 @@ public sealed partial class MainForm : Form, IStudioHost
         // started without a project: the start window first, a calibration chosen (or a project opened) before anything else
         else if (!quiet) Shown += (_, _) => _ = StartFlow();
         Shown += (_, _) => _ = WarmEngine();
+        // back from DiscImageStudio: a calibration made there meanwhile is said in the project's calibration lines
+        // (only a file's time is looked at here; the engine is asked only when it changed)
+        Activated += (_, _) => { if (IsHandleCreated && !IsDisposed) RefreshCalibration(); };
     }
 
     static Bitmap MarkImage(Color? colour)
@@ -301,17 +304,16 @@ public sealed partial class MainForm : Form, IStudioHost
 
     public void SetStatus(string text) => Status(text);
 
-    /// <summary>Unsaved changes (or a project never saved) are offered to be saved first: 是 saves (a new project asks
-    /// where), 否 goes on without saving, 取消 stops. A typed value still in a field counts.</summary>
+    /// <summary>What is about to read the project file gets it saved: changes are saved at once; a project never saved
+    /// asks whether to save it now (then where). A typed value still in a field counts. False: not saved.</summary>
     public bool SaveFirst(string why)
     {
         CommitTyping();
         if (doc.OnDisk && !doc.Dirty) return true;
-        string state = doc.OnDisk ? $"“{doc.Title}”改过还没保存" : $"“{doc.Title}”还没有存过";
-        var answer = Ask($"{why}\n\n{state}。要先保存吗？", AppName, MessageBoxButtons.YesNoCancel);
-        if (answer == DialogResult.Cancel) return false;
-        if (answer == DialogResult.Yes) return Save();
-        return true;
+        // a project with a file is saved without a question; a new one asks where
+        if (doc.OnDisk) return Save();
+        var answer = Ask($"{why}\n\n“{doc.Title}”还没有存过。现在保存吗？", AppName, MessageBoxButtons.OKCancel);
+        return answer == DialogResult.OK && Save();
     }
 
     /// <summary>A project worked out by a dialog through the engine: one undo step, shown at once when no change of
@@ -398,7 +400,7 @@ public sealed partial class MainForm : Form, IStudioHost
         }
     }
 
-    /// <summary>The shelf and the preview at the heights the user last gave them, within what the window has: the shelf
+    /// <summary>The shelf and the preview at the heights last dragged to, within what the window has: the shelf
     /// leaves the object list room for a few rows and its buttons; the preview takes at most 40 % of the right column,
     /// so that the properties are not squeezed on a small (or highly scaled) screen.</summary>
     void FitSplits()
@@ -456,7 +458,7 @@ public sealed partial class MainForm : Form, IStudioHost
 
     internal string StatusText => (status.Text ?? "").Replace("&&", "&");
 
-    /// <summary>Only what the user is waiting for is said (a change handed to the engine, an import); the checks and
+    /// <summary>Only what is being waited for is said (a change handed to the engine, an import); the checks and
     /// hints it works out behind the scenes are not (no constant 正在计算).</summary>
     void ShowEngineBusy()
     {
@@ -468,7 +470,7 @@ public sealed partial class MainForm : Form, IStudioHost
     internal void Fault(Exception e)
     {
         Faults++;
-        Status("出了点问题，这一步没做成（详情记在 window.log）：" + e.Message);
+        Status("出了点问题，这一步没做成，详情记在 window.log：" + e.Message);
         LogWindow(e.ToString());
     }
 
@@ -496,9 +498,8 @@ public sealed partial class MainForm : Form, IStudioHost
             Application.Restart();
     }
 
-    void About() => Tell($"{AppName}（{EnglishName}）{Version}\n\n盘面、调色和属性栏在这个窗口里即时算；检查、提示、衍射预览、导出和刻录由后台引擎按原来的规则算" +
-                         (engine.Packaged is not null ? "（程序旁边 engine 文件夹里打包好的引擎，不用 Python）。\n" : $"（项目文件夹 {engine.Root} 里的 Python）。\n") +
-                         $"引擎日志：{EngineClient.LogPath}\n\n开源：GNU GPL v3 或更新版本。{Homepage}", "关于", MessageBoxIcon.Information);
+    // (how the program is built and where its log is: not said here)
+    void About() => Tell($"{AppName} {Version}\n\n开源：GNU GPL v3 或更新版本。{Homepage}", "关于", MessageBoxIcon.Information);
 
     // ---- keys (undo, redo, delete and the arrow keys only when no input box has the focus) ---------------------
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) => HandleKey(keyData) || base.ProcessCmdKey(ref msg, keyData);

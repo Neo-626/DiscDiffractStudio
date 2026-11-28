@@ -36,8 +36,8 @@ from . import BITS_PER_SECTOR, BITS_PER_SYNC_FRAME
 from . import lang
 from . import dvd_chain as dc
 from .geometry import Spiral, preset_from_meta
-from .multiview import STRING_CODE, BlockMapper, for_workers, linear_to_srgb, load_layout, read_block_bytes, sibling
-from .parallel import add_jobs_argument, batches, in_order, resolve_jobs, worker_pool
+from .multiview import STRING_CODE, BlockMapper, for_workers, linear_to_srgb, load_layout, per_cell_bytes, read_block_bytes, sibling
+from .parallel import add_jobs_argument, batches, in_order, jobs_for_memory, resolve_jobs, worker_pool
 from .strings import VARIANTS
 from .verify import chain_check, new_tally
 from .viewing import LAMBDA_NM, T_UM, Response, cmf_xyz, lamp_spectrum
@@ -64,6 +64,14 @@ class Context:
         self.mapper = BlockMapper(layout, spiral)
         self.bridge_bytes = sorted({c for _, _, c in layout.bridges if c is not None})
         self._iso = None
+        self.holo, self.holo_pictures = holo_written(meta, getattr(args, "layout", None))
+
+    def c_written(self, lba0):
+        """(16 * 2048,) bool: the bytes of the block that the C' search wrote (None when there are none)."""
+        if self.holo is None:
+            return None
+        m = self.holo.block_mask(lba0)
+        return m if m.any() else None
 
     @property
     def iso(self):
@@ -92,6 +100,43 @@ class Context:
         return raw ^ dc.scrambler_mask(int(lba0) + self.meta["psn_offset"])[None, :]
 
 
+def holo_written(meta, layout_path):
+    """(holo.post.Written, {picture index}) of an image with pictures written the C' way, else (None, set())."""
+    holo = meta.get("holo")
+    if not holo:
+        return None, set()
+    from .holo.post import Written
+    with np.load(os.path.join(os.path.dirname(os.path.abspath(layout_path)), holo["file"])) as z:
+        written = Written({k: z[k] for k in z.files}, holo.get("writing"))
+    return written, {int(d["index"]) for d in holo["pictures"]}
+
+
+def writing_part(ctx, result, n_blocks=24):
+    """管住纠错字节 / 暗背景: ECC blocks spread over the whole image, and some through every picture, pushed through the
+    recorder's whole chain (holo.post.writing_check). Fills result["writing"]."""
+    from .holo.post import writing_check
+    from .multiview import read_block_bytes
+    w = ctx.holo
+    t0 = time.time()
+    total = ctx.meta["total_sectors"] // 16
+    blocks = {int(b) * 16 for b in np.linspace(0, total - 1, n_blocks).round()}
+    for p in ctx.layout.pictures:
+        blocks |= set(sample_blocks(ctx.layout, ctx.spiral, p, 4))
+    # a picture reaching past the recordable ring samples a block at the image's very end, or past it: reading it
+    # gives nothing, so only whole blocks inside the image are kept
+    blocks = {b for b in blocks if 0 <= b and b + 16 <= total * 16}
+    acc = {"blocks": 0}
+    for lba0 in sorted(blocks):
+        raw, _ = read_block_bytes(ctx.iso, lba0, ctx.meta["psn_offset"])
+        for k, v in writing_check(raw, lba0, ctx.meta["psn_offset"], w).items():
+            acc[k] = acc.get(k, 0) + v
+        acc["blocks"] += 1
+    acc.update({"steer_po": w.steer, "dark_background": w.dark, "seconds": time.time() - t0})
+    result["writing"] = acc
+    print(f"writing: {acc['blocks']} blocks, {acc['po_bytes']} steered PO bytes checked, {acc['po_bytes_wrong']} not as wanted; "
+          f"{acc['frames']} dark / steered frames, {acc['frames_differ']} not as written; {acc['rll_violations']} run-length violations")
+
+
 _CTX = None                 # in a worker process: its Context
 
 
@@ -106,14 +151,16 @@ def _readback_task(task):
 
 
 def _analyse_task(n):
-    return analyse_picture(_CTX.iso, _CTX.layout, _CTX.spiral, _CTX.meta, n, _CTX.args)
+    return analyse_picture(_CTX.iso, _CTX.layout, _CTX.spiral, _CTX.meta, n, _CTX.args, _CTX.holo, n in _CTX.holo_pictures)
 
 
-def new_readback_tally(with_strings):
+def new_readback_tally(with_strings, with_holo=False):
     tally = {"bytes_in_sectors": 0, "differ_from_rule": 0, "differ_far_from_any_edge": 0,
              "foreign_far_from_any_edge": 0, "outside_sectors_not_background": 0, "blocks_through_pictures": 0}
     if with_strings:
         tally["lit_bytes"] = 0
+    if with_holo:                                          # bytes the C' search wrote: not the layout's rule, not compared
+        tally["c_written_bytes"] = 0
     return tally
 
 
@@ -132,7 +179,7 @@ def readback_blocks(ctx, blocks, data=None):
     counting grid, lit or not; counts says how many bytes of the blocks have that key. Only the bins that the
     blocks touch are listed, so the result is small and adding results up in any order gives the same grids."""
     layout = ctx.layout
-    tally = new_readback_tally(bool(layout.groups))
+    tally = new_readback_tally(bool(layout.groups), ctx.holo is not None)
     keys = [[] for _ in layout.pictures]
     foreign = [0] * len(layout.pictures)
     (_string_blocks if layout.groups else _plain_blocks)(ctx, blocks, data, tally, keys, foreign)
@@ -181,10 +228,12 @@ def read_back(ctx, pool, progress):
     n_blocks = ctx.meta["total_sectors"] // 16
     # counts are kept on a grid FINE times finer than the cells, so that they can be smoothed with the eye's
     # blur afterwards; counting per cell would beat against the 32-turn threshold cycle (47 um vs 50 um cells)
-    acc = [{"lit": np.zeros((p.n_views, p.ny * FINE, p.nx * FINE), dtype=np.float32),
+    # a picture written the C' way is not rebuilt: its bytes are not one view per turn (none are counted for it)
+    acc = [{"lit": None, "all": None, "foreign": 0} if n in ctx.holo_pictures else
+           {"lit": np.zeros((p.n_views, p.ny * FINE, p.nx * FINE), dtype=np.float32),
             "all": np.zeros((p.n_views, p.ny * FINE, p.nx * FINE), dtype=np.float32), "foreign": 0}
-           for p in layout.pictures]
-    tally = new_readback_tally(bool(layout.groups))
+           for n, p in enumerate(layout.pictures)]
+    tally = new_readback_tally(bool(layout.groups), ctx.holo is not None)
     spans = batches(n_blocks, READBACK_BATCH_BLOCKS)
     tasks = ((first, stop, ctx.read_blocks(first, stop)) for first, stop in spans)      # read as they are handed out
     parts = (readback_blocks(ctx, range(a, b), data) for a, b, data in tasks) if pool is None else in_order(pool, _readback_task, tasks)
@@ -205,6 +254,10 @@ def _plain_blocks(ctx, blocks, data, tally, keys, foreign):
         q = ctx.descrambled(data, k, lba0)
         qf = q.reshape(-1)
         not_bg = qf != layout.off_byte
+        cw = ctx.c_written(lba0)                          # bytes the C' search wrote: not the layout's rule
+        if cw is not None:
+            tally["c_written_bytes"] += int(cw.sum())
+            not_bg &= ~cw
         sl = mapper.slices(lba0)
         if not sl:
             tally["outside_sectors_not_background"] += int(np.count_nonzero(not_bg))
@@ -218,11 +271,15 @@ def _plain_blocks(ctx, blocks, data, tally, keys, foreign):
             qs = qf[ia:ib]
             # byte for byte against the layout rule, with positions from the reference spiral
             diff = (qs != layout.bytes_at(r, th)) & ~np.isin(qs, bridge_bytes)
+            if cw is not None:
+                diff &= ~cw[ia:ib]
             tally["bytes_in_sectors"] += int(qs.size)
             if diff.any():
                 tally["differ_from_rule"] += int(diff.sum())
                 tally["differ_far_from_any_edge"] += int(np.count_nonzero(edge_distance(layout, X[diff], Y[diff], th[diff]) > 1e-3))
             for n, p in enumerate(layout.pictures):
+                if n in ctx.holo_pictures:
+                    continue
                 j, i, inside = p.cell_index(X, Y)
                 if not inside.any():
                     continue
@@ -267,18 +324,22 @@ def _string_blocks(ctx, blocks, data, tally, keys, foreign):
         lba0 = b * 16
         q = ctx.descrambled(data, k, lba0)
         codes = mapper.block_codes(lba0)
+        cw = ctx.c_written(lba0)                          # bytes dvdgrating.holo wrote: not the layout's rule
+        keep = np.ones(q.size, dtype=bool) if cw is None else ~cw
+        if cw is not None:
+            tally["c_written_bytes"] += int(cw.sum())
         if codes is None:
-            tally["outside_sectors_not_background"] += int(np.count_nonzero(q != layout.off_byte))
+            tally["outside_sectors_not_background"] += int(np.count_nonzero((q.reshape(-1) != layout.off_byte) & keep))
             continue
         tally["blocks_through_pictures"] += 1
         if (codes >= STRING_CODE).any():
             want, lit = layout.resolve_strings(codes)
         else:
             want, lit = codes.astype(np.uint8), np.zeros(codes.shape, dtype=bool)
-        tally["differ_from_rule"] += int(np.count_nonzero(q != want))
-        on = (lit | ((q != layout.off_byte) & (codes < STRING_CODE))).reshape(-1)   # lit by a string or a single-byte carrier
+        tally["differ_from_rule"] += int(np.count_nonzero((q != want).reshape(-1) & keep))
+        on = (lit | ((q != layout.off_byte) & (codes < STRING_CODE))).reshape(-1) & keep   # lit by a string or a single-byte carrier
         tally["lit_bytes"] += int(on.sum())
-        covered = np.zeros(on.size, dtype=bool)
+        covered = ~keep
         for ia, ib in mapper.slices(lba0):
             covered[ia:ib] = True
             arc = mapper.arcs(lba0, ia, ib)
@@ -286,6 +347,8 @@ def _string_blocks(ctx, blocks, data, tally, keys, foreign):
             X, Y = layout.canvas_xy(r, th)
             tally["bytes_in_sectors"] += int(ib - ia)
             for n, p in enumerate(layout.pictures):
+                if n in ctx.holo_pictures:
+                    continue
                 inside = p.contains(X, Y)
                 if not inside.any():
                     continue
@@ -344,12 +407,13 @@ def classes_of(layout, n):
     return names, carr, slot
 
 
-def channel_and_light(iso, layout, spiral, meta, n, blocks, centre_mm=None):
+def channel_and_light(iso, layout, spiral, meta, n, blocks, centre_mm=None, written=None):
     """Full-chain encode of sampled blocks through picture n; pit-level checks (dvdgrating.verify.chain_check);
     class-resolved spectra of the sync frames inside the picture.
 
     iso: open ISO, or None to take the bytes the layout produces. centre_mm: use only windows within this
-    distance (along the track) of the picture's centre line."""
+    distance (along the track) of the picture's centre line. written: holo.post.Written of an image some of whose
+    bytes dvdgrating.holo wrote (left out of the code-word tally; they are checked on their own)."""
     picture = layout.pictures[n]
     names, carr, slot = classes_of(layout, n)
     n_own = len(names)
@@ -367,10 +431,11 @@ def channel_and_light(iso, layout, spiral, meta, n, blocks, centre_mm=None):
         if codes is None:
             continue
         q_iso = read_block_bytes(iso, lba0, meta["psn_offset"])[1] if iso is not None else None
-        _, levels, q, lit = chain_check(layout, codes, lba0 + meta["psn_offset"], tally, q_iso)
+        skip = written.block_mask(lba0).reshape(16, -1) if written is not None and iso is not None else None
+        _, levels, q, lit = chain_check(layout, codes, lba0 + meta["psn_offset"], tally, q_iso, skip)
         x = levels.astype(np.float64) * 2 - 1
         # class of every payload byte, then of every code-word slot
-        c = np.full(q.shape, n_own, dtype=np.int8)
+        c = np.full(q.shape, n_own, dtype=np.int16)        # a class per view: more than 127 views happen
         for v, byte in enumerate(picture.carriers):
             if not hasattr(byte, "strings"):
                 c[(q == byte) & ~lit] = v
@@ -379,7 +444,7 @@ def channel_and_light(iso, layout, spiral, meta, n, blocks, centre_mm=None):
             for gi, (pn, v, o, s) in enumerate(layout.string_views):
                 if pn == n:
                     c[lit & (g == gi)] = v if o < 0 else slot[(o, s)]
-        cls = np.full((16, 26, SLOTS), n_cls - 1, dtype=np.int8)
+        cls = np.full((16, 26, SLOTS), n_cls - 1, dtype=np.int16)
         cls[:, frame_of, slot_of] = c
         cls_bits = cls.reshape(16 * 26, SLOTS)[:, slot_bit].reshape(-1)     # class of every channel bit
         # analysis windows: one sync frame long (0.2 mm of track), half overlapping so that every bit gets
@@ -432,13 +497,52 @@ def carrier_period_um(c):
     return float(T_UM * line_spectrum([c])[0][0])
 
 
-def analyse_picture(iso, layout, spiral, meta, n, args):
-    """Channel check and light budget of picture n. Returns (result dict, things for the plot, lines to print)."""
+def holo_channel(iso, layout, spiral, meta, n, args, written):
+    """Channel check of picture n written the C' way: sampled ECC blocks through it go through the recorder's whole
+    chain (holo.post.chain_frames), and in every frame the search wrote the pits must be the bytes' own code words
+    (the recorder had no choice). No light budget: the light of such a picture is not one carrier per view."""
+    from .holo.post import chain_frames
+    from .multiview import read_block_bytes
+    t0 = time.time()
+    pic = layout.pictures[n]
+    runs = written.by_picture.get(n, np.zeros((0, 2), dtype=np.int64))
+    psn = meta["psn_offset"]
+    blocks = same = differ = rll = unsteered = 0
+    for lba0 in sample_blocks(layout, spiral, pic, args.blocks):
+        f0 = int(lba0) * 26
+        fr = written.frames_in(f0, f0 + 16 * 26, runs)
+        if fr.size == 0 or iso is None:
+            continue
+        rel = fr - f0
+        if written.steer:                                  # PO frames in rows the steering could not reach: the recorder's
+            off = np.isin(rel, written.unsteered_po(int(lba0) // 16))      # own PO bytes, as planned
+            unsteered += int(off.sum())
+            rel = rel[~off]
+        raw, _ = read_block_bytes(iso, lba0, psn)
+        s, d, r = chain_frames(raw, int(lba0) + psn, rel, written.steer)
+        blocks += 1
+        same, differ, rll = same + s, differ + d, rll + r
+    channel = {"c_write": True, "blocks": blocks, "payload_words": blocks * 16 * dc.PAYLOAD_BYTES,
+               "c_frames_checked": same + differ, "c_frames_differ": differ, "rll_violations": rll,
+               "c_po_frames_unsteered": unsteered, "seconds": time.time() - t0}
+    said = [f"picture {pic.name} (C' writing): {blocks} blocks, {same + differ} searched sync frames through the whole chain, "
+            f"{differ} not as searched, {rll} run-length violations"
+            + (f"; {unsteered} PO frames in rows the steering could not reach (the recorder's own PO bytes there)" if unsteered else "")]
+    return {"channel": channel, "light_budget": [], "lit_share_in_windows": []}, None, said
+
+
+def analyse_picture(iso, layout, spiral, meta, n, args, written=None, c_picture=False):
+    """Channel check and light budget of picture n. Returns (result dict, things for the plot, lines to print).
+    written: what dvdgrating.holo wrote into the image (holo.post.Written), if anything; c_picture: picture n was
+    written the C' way (then its own check, holo_channel)."""
+    if c_picture:
+        return holo_channel(iso, layout, spiral, meta, n, args, written)
     pic = layout.pictures[n]
     chirped = any(getattr(c, "variant", None) is not None for c in pic.all_carriers())
     blocks = sample_blocks(layout, spiral, pic, args.blocks)
     t0 = time.time()
-    density, stats, tally, names, carr = channel_and_light(iso, layout, spiral, meta, n, blocks, 2.0 if chirped else None)
+    density, stats, tally, names, carr = channel_and_light(iso, layout, spiral, meta, n, blocks, 2.0 if chirped else None,
+                                                           written)
     all_names = names + ["filler", "uncontrolled"]
     channel = {"blocks": tally["blocks"], "payload_words": tally["blocks"] * 16 * dc.PAYLOAD_BYTES,
                "transition_mismatch": tally["single_mismatch"], "single_byte_words": tally["single_words"],
@@ -515,6 +619,8 @@ def run(args):
     t_start = time.time()
     jobs = resolve_jobs(args.jobs)
     layout, meta = load_layout(args.layout)
+    if jobs > 1:                                           # every worker gets a copy of the layout's per-cell arrays
+        jobs = jobs_for_memory(jobs, per_cell_bytes(layout))
     preset = preset_from_meta(meta)
     spiral = Spiral(preset)
     os.makedirs(args.out, exist_ok=True)
@@ -539,14 +645,18 @@ def run(args):
             rebuilt = None
             if with_readback:
                 rebuilt = readback_part(ctx, pool, result)
+            if ctx.holo is not None and (ctx.holo.steer or ctx.holo.dark) and ctx.iso is not None:
+                writing_part(ctx, result)
 
             # ---- 2 and 3. channel and light budget ---------------------------------------------
             result["pictures"], plot_data = {}, {}
             for k, n in enumerate(chosen):
-                res, extra, said = analyses[k].result() if pool is not None else analyse_picture(ctx.iso, layout, spiral, meta, n, args)
+                res, extra, said = analyses[k].result() if pool is not None else analyse_picture(
+                    ctx.iso, layout, spiral, meta, n, args, ctx.holo, n in ctx.holo_pictures)
                 print("\n".join(said), flush=True)
                 result["pictures"][layout.pictures[n].name] = res
-                plot_data[layout.pictures[n].name] = extra
+                if extra is not None:                      # none for a picture written the C' way
+                    plot_data[layout.pictures[n].name] = extra
     finally:
         ctx.close()
     first = result["pictures"][layout.pictures[chosen[0]].name]
@@ -570,6 +680,10 @@ def readback_part(ctx, pool, result):
     acc, tally = read_back(ctx, pool, lambda n, m: print(f"  read-back {n / m:.0%}", flush=True))
     rebuilt, rows = [], []
     for p, a in zip(layout.pictures, acc):
+        if a["lit"] is None:                                       # written the C' way: no view has turns of its own
+            rows.append({"picture": p.name, "view": None, "carrier": "C'", "c_write": True})
+            rebuilt.append(None)
+            continue
         want = view_lit_share(p)
         sigma = EYE_BLUR_MM / p.cell_mm                              # in cells
         # a turned picture owns only the cells of its mask: the design is smoothed and compared there only
@@ -601,7 +715,12 @@ def readback_part(ctx, pool, result):
           f"{tally['differ_from_rule']} of {tally['bytes_in_sectors']} bytes differ from the layout rule, "
           f"{tally['differ_far_from_any_edge']} of them more than 1 um from a cell border; "
           f"{tally['outside_sectors_not_background']} stray bytes elsewhere")
+    if "c_written_bytes" in tally:
+        print(f"  {tally['c_written_bytes']} bytes written by the C' search, left out of the comparison")
     for row in rows:
+        if row.get("c_write"):
+            print(f"  picture {row['picture']}: written the C' way, not rebuilt view by view")
+            continue
         print(f"  picture {row['picture']} view {row['view']}: correlation {row['correlation']:.5f}, "
               f"rms error {row['rms_error']:.4f}, largest error {row['max_error']:.3f}")
     return rebuilt
@@ -639,15 +758,27 @@ def write_md(path, res, layout):
         lines += ["| 图 | 视角 | 载波 | 相关系数 | 均方根误差 | 最大误差 | 平均点亮比例（回读 / 设计） |",
                   "|---|---|---|---|---|---|---|"]
         for r in rb["views"]:
+            if r.get("c_write"):
+                lines.append(f"| {r['picture']} | 全部 | 无横纹写法 | — | — | — | — |")
+                continue
             lines.append(f"| {r['picture']} | {r['view']} | {r['carrier']} | {r['correlation']:.5f} | {r['rms_error']:.4f} | "
                          f"{r['max_error']:.3f} | {r['mean_lit_share'][0]:.4f} / {r['mean_lit_share'][1]:.4f} |")
         lines.append("\n误差以“该视角的轨道全部点亮”为 1。\n")
+        if "c_written_bytes" in rb:
+            lines.append(f"无横纹写法、暗背景、管住纠错字节写下的 {rb['c_written_bytes']} 个字节（无横纹写法的图每一小段轨道都带全部视角，"
+                         "不按视角回读）不属于排版规则，上面的比对把它们除外；它们是否被刻录机原样写出，见第 2 部分。\n")
     names = list(res["pictures"])
     lines += ["## 2. 全链路信道检查\n",
               f"在图 {'、'.join(names)} 的径向范围内各均匀取若干个 ECC 块，补上扇区头、EDC、扰码、PI/PO 校验、SYNC，"
               "并按带 DSV 控制的 EFMPlus 编码成坑点序列。\n"]
     for name in names:
         ch = res["pictures"][name]["channel"]
+        if ch.get("c_write"):
+            lines += [f"**图 {name}**（无横纹写法，{ch['blocks']} 个块）\n",
+                      f"- 显卡搜出来的同步帧 {ch['c_frames_checked']} 个：坑点序列与这些字节自己的码字（从同步码后的状态 1 起）"
+                      f"不一致的有 {ch['c_frames_differ']} 个（允许整体反相；扇区头后面从第 15 个字节比起）。",
+                      f"- 游程超出 3T–11T 的同步帧：{ch['rll_violations']} 个。\n"]
+            continue
         lines += [f"**图 {name}**（{ch['blocks']} 个块，{ch['payload_words']} 个用户码字）\n",
                   f"- 单字节载波和填充的码字 {ch['single_byte_words']} 个，跳变数与该字节应有的不一致的有 {ch['transition_mismatch']} 个。",
                   f"- 游程超出 3T–11T 的同步帧：{ch['rll_violations']} 个。"]
@@ -660,11 +791,21 @@ def write_md(path, res, layout):
         lines.append(f"- 完全落在图片内的同步帧 {ch['sync_frames_inside_picture']} 个"
                      + ("（这幅图的载波周期随位置变化，只取离图片中线 2 mm 以内的）" if ch["windows_near_centre_line_only"] else "")
                      + "，其中信道位的归属：" + "，".join(f"{k} {v:.1%}" for k, v in ch["bit_share"].items()) + "。\n")
+    if "writing" in res:
+        wr = res["writing"]
+        what = "、".join(w for w, on in (("管住纠错字节", wr["steer_po"]), ("暗背景", wr["dark_background"])) if on)
+        lines += [f"**{what}**（全盘均匀取的块和每幅图里取的块，共 {wr['blocks']} 个，走一遍刻录机的全链路）\n",
+                  f"- 管住的纠错字节（不是无横纹写法的图写的那些）{wr['po_bytes']} 个，没有算成要的样子的 {wr['po_bytes_wrong']} 个。",
+                  f"- 暗填充的同步帧和管住的纠错字节所在的同步帧 {wr['frames']} 个，坑点序列与这些字节自己的码字不一致的 {wr['frames_differ']} 个。",
+                  f"- 这些块里游程超出 3T–11T 的同步帧：{wr['rll_violations']} 个。\n"]
     lines += ["## 3. 进入眼睛的光从哪里来\n",
               f"用上面这些坑点序列的频谱计算（灯的光谱模型 `{res['lamp']}`）。每一行取该视角最亮的方向；"
               "δ 是接收角，即 灯半径÷灯距 + 瞳孔半径÷眼距。\n"]
     for name in names:
         pr = res["pictures"][name]
+        if pr["channel"].get("c_write"):
+            lines.append(f"**图 {name}**：无横纹写法的图每一小段轨道都带全部视角，不按载波分账，这一项不做。\n")
+            continue
         many = len(pr["lit_share_in_windows"]) > 3
         lines += [f"**图 {name}**" + ("（只列 δ = 0.010）" if many else "") + "\n",
                   "| δ | 视角 | u | 颜色 (nm) | 该看的那幅图 | 其他视角 | 其余（填充、不可控字节、切换） | 观看模型对“该看的那幅图”的预测 |",
@@ -707,7 +848,9 @@ def plots(out, layout, rebuilt, plot_data, designed):
             weight = gaussian_filter(np.ones((p.ny, p.nx)), sigma, mode="constant")
             want = [gaussian_filter(w.astype(np.float64), sigma, mode="constant") / weight for w in view_lit_share(p)]
             for v in range(p.n_views):
-                for c_, (img, title) in enumerate(((want[v], "设计"), (got[v], "从 ISO 字节重建"))):
+                for c_, (img, title) in enumerate(((want[v], "设计"), (None if got is None else got[v], "从 ISO 字节重建"))):
+                    if img is None:                        # written the C' way: not rebuilt
+                        continue
                     ax = axes[2 * r_ + c_, v] if wide else axes[r_, 2 * v + c_]
                     ax.imshow(linear_to_srgb(np.clip(img, 0, 1)), cmap="gray", vmin=0, vmax=1, interpolation="lanczos")
                     ax.set_title(f"图 {p.name} 视角 {v + 1}（{p.carrier_label(v)}）：{title}", fontsize=8 if wide else 9)

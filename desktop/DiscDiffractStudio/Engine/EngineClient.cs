@@ -98,7 +98,7 @@ public sealed class EngineClient : IDisposable
         string? found = root ?? FindRoot();
         Root = found ?? AppContext.BaseDirectory;
         Packaged = root is null ? FindPackaged() : null;              // a root named by the caller: its source engine
-        if (found is null && Packaged is null) rootError = "找不到后台引擎（程序旁边的 engine 文件夹不见了），改不了对象，也导不出镜像。";
+        if (found is null && Packaged is null) rootError = "找不到后台引擎：程序旁边的 engine 文件夹不见了，改不了对象，也导不出镜像。";
         watchdog = new System.Threading.Timer(_ => CheckDeadlines(), null, 250, 250);
     }
 
@@ -139,6 +139,7 @@ public sealed class EngineClient : IDisposable
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         psi.Environment["PYTHONUTF8"] = "1";
         psi.Environment["HOLO_LANG"] = Ui.Lang.Code;                     // the reports it writes, in the window's language
+        psi.Environment["DDSTUDIO_MODELS"] = Model.ModelFiles.Folder;    // where the downloaded models are installed
         RotateLog();                                                   // before the start: a failure leaves nothing behind
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
         try { p.Start(); }
@@ -217,7 +218,7 @@ public sealed class EngineClient : IDisposable
             catch (Exception e)
             {
                 Log("writing a request: " + e.Message);
-                Fail(id, new EngineError($"引擎收不到请求（{e.Message}），这一步没做成。再试一次会重新启动它。"));
+                Fail(id, new EngineError($"引擎收不到请求，这一步没做成：{e.Message}。再试一次会重新启动它。"));
                 try { r.Process.Kill(true); } catch (Exception) { }
                 break;
             }
@@ -326,7 +327,9 @@ public sealed class EngineClient : IDisposable
         foreach (var p in waiting.Values)
         {
             if (p.Deadline > now) continue;
-            Fail(p.Id, new EngineError($"引擎太久没有回答（{p.Cmd}），这一步没做成。"));
+            // (the command's own name, add_object and such, goes to the log only)
+            MainForm.LogWindow($"engine: no answer to {p.Cmd} in time");
+            Fail(p.Id, new EngineError("后台引擎太久没有回答，这一步没做成。"));
             // a foreground request the window waits on: the engine is stuck, so it is started afresh (never while it
             // exports or burns: that work lives in it)
             if (p.Key is null && !LongJob)

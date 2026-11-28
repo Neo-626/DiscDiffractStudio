@@ -47,8 +47,8 @@ public static class Theme
     public static readonly Color Crop = Hex(0xFFD24A);            // the crop frame and its handles
     public static readonly Color CropEdge = Hex(0x3A3000);
 
-    // the hint list: a drawn dot per row: red must be changed, orange spoils the picture, grey minor or
-    // never burned, green all checks passed
+    // the hint list: a drawn dot per row: red must be changed, orange spoils the picture, grey minor, green all
+    // checks passed
     public static readonly Color DotRed = Hex(0xD93025);
     public static readonly Color DotOrange = Hex(0xE8710A);
     public static readonly Color DotGrey = Hex(0x9AA3AE);

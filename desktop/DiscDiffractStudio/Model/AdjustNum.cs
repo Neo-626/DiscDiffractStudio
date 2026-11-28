@@ -5,12 +5,12 @@ using System.Runtime.CompilerServices;
 namespace DiscDiffractStudio.Model;
 
 /// <summary>
-/// The elementary steps of the picture adjustments, done the way numpy does them on this PC, so that the C# port
-/// gives the numbers dvdgrating/adjust.py gives, to the last bit where the libraries allow it.
+/// The elementary steps of the picture adjustments, done the way numpy does them, so that the C# port gives the
+/// numbers dvdgrating/adjust.py gives, to the last bit where the libraries allow it.
 /// <para>numpy hands <c>v @ LUMA</c> (an (..., 3) array times a 3-vector) to OpenBLAS dgemv and <c>v @ M.T</c>
-/// (times a 3x3 matrix) to dgemm. Their kernels on this PC (Haswell, with FMA) sum in the orders written below:
-/// found by comparing with numpy 2.5 / OpenBLAS 0.3.34. On another CPU numpy may round the last bit
-/// differently; that only moves values by about 1e-16.</para>
+/// (times a 3x3 matrix) to dgemm. Their Haswell kernels (with FMA) sum in the orders written below (numpy 2.5 /
+/// OpenBLAS 0.3.34). On another CPU numpy may round the last bit differently; that only moves values by about
+/// 1e-16.</para>
 /// </summary>
 internal static class AdjustNum
 {

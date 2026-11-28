@@ -34,11 +34,11 @@ PRESETS = {
     "dis-user-2": DiscPreset("dis-user-2", 23.99146239523856, 57.96489831568041, 2_297_888,
                              pitch_linear=-1.8080560875009688e-05, pitch_quadratic=2.0710286908832233e-05,
                              pitch_cubic=-1.4729269409594913e-05),
-    # A later calibration (DiscImageStudio user preset "标定2", id user-dvd-20261109-063246-597c).
+    # Another calibration (a DiscImageStudio user preset).
     # Its inner radius is only 69 nm larger than dis-user-2's, but that
     # changes the length of every turn: by radius 43 mm the two disagree by 14.5 mm along the track, so a
     # picture laid out with the wrong one comes out rotated and sheared. Use the calibration that belongs to
-    # the discs actually being burned; "auto" (see resolve_preset) takes the newest one DiscImageStudio has.
+    # the discs to be recorded; "auto" (see resolve_preset) takes the newest one DiscImageStudio has.
     "dis-user-biaoding2": DiscPreset("dis-user-biaoding2", 23.991531619344556, 57.96498503049657, 2_297_888,
                                      pitch_linear=-3.5014145371817896e-05, pitch_quadratic=4.087772214354072e-05,
                                      pitch_cubic=-1.5829613261263454e-05),
@@ -104,7 +104,7 @@ def load_discproj(path):
 def latest_dis_user_preset(path=None):
     """The newest calibration in DiscImageStudio's user presets, or None.
 
-    Calibrations made in DiscImageStudio get ids like user-dvd-20261109-063246-597c; the generic
+    Calibrations made in DiscImageStudio get ids like user-dvd-YYYYMMDD-HHMMSS-xxxx; the generic
     "user-custom-dvd" entry (nominal 24 / 58 mm) is not a calibration and is ignored."""
     import re
     best = None

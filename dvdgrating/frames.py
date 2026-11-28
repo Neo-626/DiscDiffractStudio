@@ -15,6 +15,7 @@ unlit that the shifts drag in, which differ from frame to frame and would show a
 """
 import collections
 import contextlib
+import itertools
 import json
 import os
 import threading
@@ -43,10 +44,194 @@ _pool_lock = threading.Lock()
 _local = threading.local()
 
 
+PNG_LEVEL = 3                     # zlib level of the frames the program writes (against Pillow's 6: a third quicker,
+                                  # files some 2 % larger, the same pixels)
+
+
+def save_pngs(files, arrays, workers=None, later=False):
+    """Each uint8 array (from an iterable, made one at a time) into its PNG file, a few at a time on threads (Pillow
+    lets go of the interpreter while it compresses), never more than a couple of arrays per thread waiting. The
+    files are the same as saving them one by one (at PNG_LEVEL). The arrays are kept in memory too (made()), so that
+    what reads the frames next takes them from there instead of decoding the files again.
+
+    later: return as soon as the arrays are made; the files are written on a thread of their own, each under another
+    name first (a half-written file is never taken for a frame), and read from memory meanwhile (exists(), open_image;
+    flush() waits for them). For frames that can be made again from the object's own files: a program closed before
+    they are written leaves them to be made the next time they are needed."""
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+    keep = not fresh()                                     # (the exporter reads its frames from the files)
+    if later and keep:
+        for f, a in zip(files, arrays):
+            _keep_made(f, a, written=False)
+            _write_later(f, a)
+        return
+    workers = workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+    pending = []
+
+    def one(f, a):
+        Image.fromarray(a).save(f, compress_level=PNG_LEVEL)
+        if keep:
+            _keep_made(f, a, written=True)
+    with ThreadPoolExecutor(workers) as pool:
+        for f, a in zip(files, arrays):
+            pending.append(pool.submit(one, f, a))
+            if len(pending) >= 2 * workers:
+                pending.pop(0).result()
+        for p in pending:
+            p.result()
+
+
+# The frames this run of the program has made, in memory (a picture turned makes a couple of hundred frames: its new
+# preview takes them from here instead of decoding the files again, and does not wait for PNG compression). A frame is
+# taken from here only while its file is the one written from it (time and size), or is still being written; never by
+# the exporter (fresh_frames).
+MADE_MB = 3072                    # all kept: the oldest of those whose files are written are let go beyond this; those
+                                  # still to be written are kept, and their maker waits while they alone come to more
+WRITERS = 4                       # threads writing the files of save_pngs(later=True) (the rest of the processor is
+                                  # left to what is being done with the frames meanwhile)
+_made = collections.OrderedDict()            # normcase(abspath) -> [uint8 array, (mtime_ns, size) once written, or None,
+_made_bytes = [0, 0]                         #  its number]; [all kept, still to be written]
+_made_cond = threading.Condition()
+_made_numbers = itertools.count(1)
+_writer = None
+_writes = set()
+
+
+def _norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _keep_made(path, arr, written):
+    n = _norm(path)
+    st = None
+    if written:
+        s = os.stat(path)
+        st = (s.st_mtime_ns, s.st_size)
+    with _made_cond:
+        old = _made.pop(n, None)
+        if old is not None:
+            _made_bytes[0] -= old[0].nbytes
+            if old[1] is None:
+                _made_bytes[1] -= old[0].nbytes
+        _made[n] = [arr, st, next(_made_numbers)]
+        _made_bytes[0] += arr.nbytes
+        if st is None:
+            _made_bytes[1] += arr.nbytes
+        _let_go()
+        _made_cond.notify_all()
+
+
+def _let_go():
+    """(under _made_cond) the oldest frames already written, until all kept fit into MADE_MB."""
+    for key in list(_made):
+        if _made_bytes[0] <= MADE_MB * 2 ** 20:
+            return
+        arr, st, _ = _made[key]
+        if st is not None:
+            del _made[key]
+            _made_bytes[0] -= arr.nbytes
+
+
+def _write_later(path, arr):
+    global _writer
+    from concurrent.futures import ThreadPoolExecutor
+    with _made_cond:
+        while _made_bytes[1] > MADE_MB * 2 ** 20 and _writes:         # (the maker waits for the writer)
+            _made_cond.wait(1.0)
+        if _writer is None:
+            _writer = ThreadPoolExecutor(max(1, min(WRITERS, (os.cpu_count() or 2) - 1)), thread_name_prefix="frame_files")
+        job = _writer.submit(_write_one, path, arr)
+        _writes.add(job)
+    job.add_done_callback(_written)
+
+
+def _write_one(path, arr):
+    from PIL import Image
+    n = _norm(path)
+    try:
+        part = f"{os.path.splitext(path)[0]}.part.png"
+        Image.fromarray(arr).save(part, compress_level=PNG_LEVEL)
+        os.replace(part, path)
+        s = os.stat(path)
+        st = (s.st_mtime_ns, s.st_size)
+    except BaseException:
+        st = None                                          # never written (the disc full, the folder gone): forgotten,
+        raise                                              # and made again when it is needed
+    finally:
+        with _made_cond:
+            e = _made.get(n)
+            if e is not None and e[0] is arr and e[1] is None:
+                _made_bytes[1] -= arr.nbytes
+                if st is None:
+                    del _made[n]
+                    _made_bytes[0] -= arr.nbytes
+                else:
+                    e[1] = st
+                    _let_go()
+            _made_cond.notify_all()
+
+
+def _written(job):
+    with _made_cond:
+        _writes.discard(job)
+        _made_cond.notify_all()
+
+
+def flush(timeout=None):
+    """Wait until the frames save_pngs(later=True) took are in their files (True), or the timeout has passed."""
+    import concurrent.futures
+    with _made_cond:
+        jobs = list(_writes)
+    if not jobs:
+        return True
+    done, left = concurrent.futures.wait(jobs, timeout=timeout)
+    return not left
+
+
+def made(path):
+    """The uint8 array of a frame file this run made (save_pngs) while the file is still what it wrote from it, or is
+    still being written; else None."""
+    e = _made_entry(path)
+    return None if e is None else e[0]
+
+
+def _made_entry(path):
+    """(array, its number) of made(path), or None. The number tells one making of the file from another."""
+    n = _norm(path)
+    with _made_cond:
+        e = _made.get(n)
+        if e is None:
+            return None
+        arr, st, number = e
+    if st is not None:
+        try:
+            s = os.stat(path)
+        except OSError:
+            return None
+        if (s.st_mtime_ns, s.st_size) != st:
+            return None
+    with _made_cond:
+        if n in _made:
+            _made.move_to_end(n)
+    return arr, number
+
+
+def exists(path):
+    """The frame file is there, or is being written from a frame in memory."""
+    return os.path.exists(path) or made(path) is not None
+
+
+def fresh():
+    """Is this thread in a fresh_frames() block (the exporter's)?"""
+    return bool(getattr(_local, "fresh", False))
+
+
 @contextlib.contextmanager
 def fresh_frames():
     """Within this block (in this thread, and the frames it hands to other threads) frames are read from their
-    files, never taken from what was kept: the exporter's builds."""
+    files, never taken from what was kept: the exporter's builds. The frames still being written are waited for."""
+    flush()
     before = getattr(_local, "fresh", False)
     _local.fresh = True
     try:
@@ -94,6 +279,10 @@ def _file_key(spec):
     """What tells a file's contents apart without reading it: path, frame, file id (a file renamed over it is
     another file), time and size."""
     path, index = split_spec(spec)
+    if index is None:
+        e = _made_entry(path)                              # a frame this run made: that making (its file may still be
+        if e is not None:                                  # being written)
+            return _norm(path), None, "made", e[1]
     st = os.stat(path)
     return os.path.normcase(os.path.abspath(path)), index, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
 
@@ -127,20 +316,26 @@ def _pil_filter(name):
     return {"lanczos": Image.LANCZOS, "bicubic": Image.BICUBIC, "bilinear": Image.BILINEAR, "nearest": Image.NEAREST}[name]
 
 
-def open_image(spec):
-    """The image of a spec as Pillow has it. A frame index picks a frame of an animated file."""
+def open_image(spec, fresh=None):
+    """The image of a spec as Pillow has it. A frame index picks a frame of an animated file. fresh: read from the
+    file whatever this run made (default: as fresh_frames says for this thread)."""
     from PIL import Image
     path, index = split_spec(spec)
+    fresh = getattr(_local, "fresh", False) if fresh is None else fresh
+    if index is None and not fresh:
+        arr = made(path)                                   # a frame this run made: what its file holds, not decoded again
+        if arr is not None:
+            return Image.fromarray(arr)
     im = Image.open(path)
     if index is not None:
         im.seek(index)
     return im
 
 
-def open_rgb(spec):
+def open_rgb(spec, fresh=None):
     """8-bit sRGB image; transparent parts become black; 16-bit grey keeps only its top 8 bits."""
     from PIL import Image
-    im = open_image(spec)
+    im = open_image(spec, fresh)
     if im.mode in ("RGBA", "LA", "P", "PA"):
         im = im.convert("RGBA")
         im = Image.alpha_composite(Image.new("RGBA", im.size, (0, 0, 0, 255)), im)
@@ -167,6 +362,21 @@ def crop_box(size, crop, aspect):
     return box
 
 
+def _srgb8(spec, nx, ny, crop, base=None, fresh=None):
+    """(ny, nx, 3) uint8 sRGB of an image brought to the cell grid (decoded, cropped, resized), kept under `base`."""
+    srgb8 = _srgb_kept.get(base) if base is not None else None
+    if srgb8 is None:
+        im = open_rgb(spec, fresh)
+        box = crop_box(im.size, crop, nx / ny)
+        if box != (0, 0) + im.size:
+            im = im.crop(box)
+        im = im.resize((nx, ny), _pil_filter("lanczos"))
+        srgb8 = np.asarray(im)
+        if base is not None:
+            _srgb_kept.put(base, srgb8)
+    return srgb8
+
+
 def linear_rgb_cells(spec, nx, ny, crop=None, layers=None, _fresh=None):
     """(ny, nx, 3) linear-light RGB of an image brought to the cell grid. layers: picture adjustments
     (adjust.chain), applied on the cell grid; none leaves the path exactly as without them."""
@@ -182,16 +392,7 @@ def linear_rgb_cells(spec, nx, ny, crop=None, layers=None, _fresh=None):
             hit = _cells_kept.get(key)
             if hit is not None:
                 return hit.copy()
-    srgb8 = _srgb_kept.get(base) if base is not None else None
-    if srgb8 is None:
-        im = open_rgb(spec)
-        box = crop_box(im.size, crop, nx / ny)
-        if box != (0, 0) + im.size:
-            im = im.crop(box)
-        im = im.resize((nx, ny), _pil_filter("lanczos"))
-        srgb8 = np.asarray(im)
-        if base is not None:
-            _srgb_kept.put(base, srgb8)
+    srgb8 = _srgb8(spec, nx, ny, crop, base, fresh)
     srgb = srgb8.astype(np.float64) / 255.0
     if layers:
         from .adjust import apply
@@ -210,6 +411,82 @@ def cells_of(specs, nx, ny, crop=None, layers=None):
     if THREADS > 1 and len(specs) > 1:
         return _pool_map(lambda s: linear_rgb_cells(s, nx, ny, crop, layers, fresh), specs)
     return [linear_rgb_cells(s, nx, ny, crop, layers, fresh) for s in specs]
+
+
+CARD_BAND_CELLS = 2_000_000       # cells of a frame the graphics card works on at once (some 0.5 GB of its memory)
+CARD_READ_AHEAD = 4               # frames decoded ahead on threads while the card works on one
+
+
+def luminance_on_card(specs, nx, ny, crop=None, layers=None, turned=None):
+    """Frame by frame, what channel_of(linear_rgb_cells(spec, ...), "luminance") gives ((ny, nx) float64), the
+    frames decoded and brought to the cells here (on threads, a few ahead) and the adjustments, linear light, the
+    turned frames' cells and the luminance worked out on the graphics card, a band of rows at a time. turned: [(the
+    turned frames in the order of specs, the cells (ny, nx bool) that take them)], one pair per slide direction, as
+    presets._grey_views has it."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import gpu
+    from .multiview import srgb_to_linear
+    cp = gpu.card()
+    luma = cp.asarray(LUMA)
+    rows = max(1, CARD_BAND_CELLS // max(1, int(nx)))
+    fresh = getattr(_local, "fresh", False)
+
+    def read(spec):
+        base = None
+        if _srgb_kept is not None and not fresh:
+            try:
+                base = (_file_key(spec), int(nx), int(ny), None if crop is None else tuple(float(v) for v in crop))
+            except OSError:
+                base = None
+        return _srgb8(spec, nx, ny, crop, base, fresh)
+
+    def linear(srgb8_rows):
+        s = cp.asarray(srgb8_rows).astype(cp.float64) / 255.0
+        if layers:
+            from .adjust import apply
+            s = apply(s, layers)
+        return srgb_to_linear(s)
+
+    sets = list(turned or ())                               # [(frames, cells)] per slide direction (presets._grey_views)
+    jobs = [(s, [t[0][k] for t in sets]) for k, s in enumerate(specs)]
+    with ThreadPoolExecutor(CARD_READ_AHEAD) as pool:
+        ahead = []
+        for job in jobs[:CARD_READ_AHEAD]:
+            ahead.append(pool.submit(lambda j=job: (read(j[0]), [read(o) for o in j[1]])))
+        for k in range(len(jobs)):
+            own8, others8 = ahead.pop(0).result()
+            if k + CARD_READ_AHEAD < len(jobs):
+                j = jobs[k + CARD_READ_AHEAD]
+                ahead.append(pool.submit(lambda j=j: (read(j[0]), [read(o) for o in j[1]])))
+            out = np.empty((int(ny), int(nx)), dtype=np.float64)
+            for r0 in range(0, int(ny), rows):
+                r1 = min(int(ny), r0 + rows)
+                lin = linear(own8[r0:r1])
+                for other8, (_, where) in zip(others8, sets):
+                    lin = cp.where(cp.asarray(where[r0:r1])[..., None], linear(other8[r0:r1]), lin)
+                out[r0:r1] = cp.asnumpy(lin @ luma)
+                del lin
+            yield out
+    cp.get_default_memory_pool().free_all_blocks()
+
+
+def merged_cells(own, other, where):
+    """Colour cells (ny, nx, 3) of `own`, those where `where` (ny, nx bool) is true from `other`: the frames of the part
+    of a picture written for the disc turned in its own plane (presets._grey_views; turned.py)."""
+    return np.where(where[..., None], other, own)
+
+
+def taken_by_place(views, steps):
+    """What presets.frames_by_place() does to the views (changed in place): the steps [(v, rows, columns, k, share)]
+    one after the other, each writing view v's cells (rows[i], columns[i]) as view k[i] is there (k[i] < 0: dark) times
+    share[i], from the views as the steps before it left them. A function of its own so that the window's preview
+    kit can follow it (engine._follow does the same to the pictures the views were made from)."""
+    for v, cy, cx, k, share in steps:
+        val = np.zeros(cy.size)
+        for kk in np.unique(k[k >= 0]):
+            s2 = k == kk
+            val[s2] = views[kk][cy[s2], cx[s2]]
+        views[v][cy, cx] = val * share
 
 
 def display_grey(spec, layers=None):
@@ -237,6 +514,19 @@ def mask_cells(spec, nx, ny, filter="bilinear", crop=None):
     if im.mode != "L":
         im = open_rgb(spec).convert("L")
     return _grey_on_cells(im, nx, ny, filter, crop)
+
+
+def alpha_cells(spec, nx, ny, crop=None):
+    """How opaque an image is on the cell grid (0..1, cropped like the frames), or None when it has no transparent
+    part at all (no alpha, or every pixel opaque). Pictures that overlap: a transparent part of the one
+    above lets the one below show there."""
+    im = open_image(spec)
+    if not (im.mode in ("RGBA", "LA", "PA") or im.mode == "P" and "transparency" in im.info):
+        return None
+    a = im.convert("RGBA").getchannel("A")
+    if a.getextrema()[0] == 255:
+        return None
+    return _grey_on_cells(a, nx, ny, "bilinear", crop)
 
 
 def _grey_on_cells(im, nx, ny, filter, crop):
@@ -329,23 +619,37 @@ def shift_on_cells(views, shifts_mm, cell_mm, mask_edges=False):
     """"cells" sampling: shift linear views on the cell grid (edge column repeated). With mask_edges the
     shifts are centred, so that both sides lose the same strip, and those strips are set to zero.
     Returns (views, masked strip in cells)."""
-    from scipy.ndimage import shift as nd_shift
+    shifts, border = shift_plan(shifts_mm, cell_mm, mask_edges)
+    if shifts is None:
+        return [shift_one(v, None, 0) for v in views], 0
+    return [shift_one(v, dx, border) for v, dx in zip(views, shifts)], border
+
+
+def shift_plan(shifts_mm, cell_mm, mask_edges=False):
+    """What shift_on_cells() does to every view, worked out from the shifts alone: (shift of each view in cells,
+    or None for no shifting; masked strip in cells). With it the views can be shifted one at a time (shift_one)."""
     if shifts_mm is None:
-        return [np.clip(v, 0.0, 1.0) for v in views], 0
+        return None, 0
     shifts = [s / cell_mm for s in shifts_mm]                              # cells
     border = 0
     if mask_edges:
         middle = 0.5 * (max(shifts) + min(shifts))
         shifts = [s - middle for s in shifts]
         border = int(np.ceil(max(abs(s) for s in shifts)))
-    out = []
-    for v, dx in zip(views, shifts):
-        v = np.clip(nd_shift(v, (0.0, dx), order=1, mode="nearest"), 0.0, 1.0)
-        if border:
-            v[:, :border] = 0.0
-            v[:, v.shape[1] - border:] = 0.0
-        out.append(v)
-    return out, border
+    return shifts, border
+
+
+def shift_one(v, dx, border):
+    """One view as shift_on_cells() makes it: shifted by dx cells (None: not at all), clipped to 0..1, the strips
+    of `border` cells at both sides set to zero."""
+    from scipy.ndimage import shift as nd_shift
+    if dx is None:
+        return np.clip(v, 0.0, 1.0)
+    v = np.clip(nd_shift(v, (0.0, dx), order=1, mode="nearest"), 0.0, 1.0)
+    if border:
+        v[:, :border] = 0.0
+        v[:, v.shape[1] - border:] = 0.0
+    return v
 
 
 def file_names(specs):

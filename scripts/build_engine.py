@@ -8,7 +8,14 @@ steps read a disc back by starting DiscDiffractStudioEngine.exe --verify-disc, b
 into a stereo pair (scripts/fetch_models.py puts it in tools/downloads) with onnxruntime, and imageio-ffmpeg's
 ffmpeg for importing video. GUI toolkits and matplotlib are left out.
 
-Usage: python scripts/build_engine.py [--check]       (needs PyInstaller)
+The three models that cut a figure out of a picture (人物浮动, dvdgrating/cutout.py; 1.2 GB) go in too when they are in
+tools/downloads/cutout_onnx; without them the engine is built all
+the same and says so when 人物浮动 is asked for. onnxruntime is packed as it is installed: the graphics-card build
+brings its CUDA provider (185 MB), which is used when the computer has CUDA 13 and cuDNN 9 (they are not packed).
+
+Usage: python scripts/build_engine.py [--check] [--out <folder>] [--no-models]       (needs PyInstaller)
+       --out: where the engine folder goes (default dist/DiscDiffractStudio/engine; only this folder is replaced)
+       --no-models: leave the models out (the release: they are downloaded and installed from the window)
 """
 import json
 import os
@@ -21,6 +28,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = "DiscDiffractStudioEngine"
 OUT = os.path.join(ROOT, "dist", "DiscDiffractStudio", "engine")
 WORK = os.path.join(ROOT, "build", "engine")
+# libraries of an installed CUDA / cuDNN (not onnxruntime's own onnxruntime_providers_cuda.dll, which is packed)
+CUDA_LIBRARIES = ("cublas", "cudnn", "cufft", "curand", "cusolver", "cusparse", "cudart", "cupti", "nvrtc", "nvjitlink", "nvinfer")
 
 
 def build():
@@ -33,8 +42,11 @@ def build():
         return ["--add-data", os.path.join(ROOT, src) + os.pathsep + dest]
 
     dist = os.path.join(WORK, "dist")
+    # --no-models: the models are not packed; the window downloads and installs them next to the program when a
+    # feature that needs them is used (Ui/ModelGate.cs)
+    with_models = "--no-models" not in sys.argv[1:]
     model = os.path.join("tools", "downloads", "depth_anything_v2_small", "model.onnx")
-    if not os.path.exists(os.path.join(ROOT, model)):
+    if with_models and not os.path.exists(os.path.join(ROOT, model)):
         raise SystemExit(f"{model} is not here: run python scripts/fetch_models.py first")
     args = [os.path.join(ROOT, "scripts", "holo_engine.py"), "--name", NAME, "--noconfirm", "--clean", "--onedir",
             "--windowed", "--icon", os.path.join(ROOT, "desktop", "DiscDiffractStudio", "app.ico"),
@@ -46,9 +58,18 @@ def build():
             *data(os.path.join("data", "lang_en.json"), "data"),            # the reports in English (dvdgrating/lang.py)
             *data(os.path.join("scripts", "burn_iso.ps1"), "scripts"),
             *data(os.path.join("scripts", "verify_disc.py"), "scripts"),
-            # one photograph made into a stereo pair: the depth model (dvdgrating/depth3d.py) and its runtime
-            *data(model, os.path.join("models", "depth_anything_v2_small")),
             "--collect-all", "onnxruntime"]
+    # one photograph made into a stereo pair: the depth model (dvdgrating/depth3d.py)
+    if with_models:
+        args += data(model, os.path.join("models", "depth_anything_v2_small"))
+    # a figure cut out by painting (dvdgrating/cutout.py): SAM 2.1 large (encoder, decoder) and InSPyReNet
+    cut = os.path.join("tools", "downloads", "cutout_onnx")
+    names = ("sam2.1_large_encoder.onnx", "sam2.1_large_decoder.onnx", "inspyrenet_base.onnx")
+    if with_models and all(os.path.exists(os.path.join(ROOT, cut, n)) for n in names):
+        for n in names:
+            args += data(os.path.join(cut, n), os.path.join("models", "cutout"))
+    elif with_models:
+        print(f"{cut} does not hold the three cut-out models: the packaged engine will not do 人物浮动")
     for unused in ("tkinter", "_tkinter", "matplotlib", "IPython", "pytest", "PyQt5", "PyQt6", "PySide2", "PySide6",
                    "notebook", "pandas"):
         args += ["--exclude-module", unused]
@@ -57,13 +78,43 @@ def build():
         args += ["--collect-all", "imageio_ffmpeg"]
     except ImportError:
         print("imageio-ffmpeg is not installed: the packaged engine will not import video")
-    pyinstaller.run(args)
-    # into the window's folder: dist/DiscDiffractStudio/engine (only this folder is replaced)
-    if os.path.exists(OUT):
-        shutil.rmtree(OUT)
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    shutil.move(os.path.join(dist, NAME), OUT)
-    exe = os.path.join(OUT, NAME + ".exe")
+    # the graphics card for writing images (dvdgrating/gpu.py): CuPy (57 MB) is packed, CUDA is not (it is
+    # the computer's own, found through CUDA_PATH as for the models); without CUDA the engine writes on the processor
+    import importlib.util
+    if importlib.util.find_spec("cupy") is not None:
+        # cupyx: 描边平涂 (dvdgrating/model3d/toon.py) draws its lines with cupyx.scipy.ndimage, whose distance
+        # transform reads its kernels from header files in the package (cupyx/scipy/ndimage/cuda/*.h)
+        args += ["--collect-all", "cupy", "--collect-all", "cupyx", "--collect-all", "cupy_backends", "--collect-all", "fastrlock",
+                 "--collect-all", "cuda.pathfinder",
+                 "--hidden-import", "graphlib"]                    # CuPy imports it at start; PyInstaller does not see it
+    else:
+        print("CuPy is not installed: the packaged engine writes images on the processor only")
+    # CUDA is not packed (the computer's own installation is used). PyInstaller follows the
+    # imports of onnxruntime's CUDA provider along the PATH and would take cuBLAS and cuDNN with it (half a gigabyte)
+    # when this computer has them: they are kept off the PATH while it runs, and whatever still came along is removed.
+    path = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join(d for d in path.split(os.pathsep) if "cuda" not in d.lower() and "cudnn" not in d.lower())
+    try:
+        pyinstaller.run(args)
+    finally:
+        os.environ["PATH"] = path
+    removed = []
+    for folder, _, files in os.walk(os.path.join(dist, NAME)):
+        for f in files:
+            if f.lower().endswith(".dll") and f.lower().startswith(CUDA_LIBRARIES):
+                os.remove(os.path.join(folder, f))
+                removed.append(f)
+    if removed:
+        print("left out (CUDA is not packed):", ", ".join(sorted(removed)))
+    # into the window's folder: dist/DiscDiffractStudio/engine, or --out (only this folder is replaced)
+    out = OUT
+    if "--out" in sys.argv[1:]:
+        out = os.path.abspath(sys.argv[sys.argv.index("--out") + 1])
+    if os.path.exists(out):
+        shutil.rmtree(out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    shutil.move(os.path.join(dist, NAME), out)
+    exe = os.path.join(out, NAME + ".exe")
     print("built", exe)
     return exe
 

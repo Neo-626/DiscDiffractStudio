@@ -34,6 +34,9 @@ public sealed class DiscCanvas : Control
     /// <summary>Whether the picture of an object can be turned (it was put on the disc from a material).</summary>
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public Func<int, bool>? CanTurn { get; set; }
+    /// <summary>Why the picture of object k cannot be turned (said on the turn button's hover).</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Func<int, string>? TurnWhyNot { get; set; }
 
     /// <summary>An object drawn afresh at every paint instead of from the kept layer (its adjustments are being
     /// tried with a slider); -1: all of them (the project's adjustments).</summary>
@@ -493,7 +496,7 @@ public sealed class DiscCanvas : Control
             if (f is not null && OnTurnButton(f, p))
             {
                 c = TurnAllowed(Selected!.Value) ? Cursors.Hand : Cursors.No;
-                hint = TurnAllowed(Selected.Value) ? "画面转 90°：箭头不动，画面在箭头下顺时针转 90°（宽高互换）。" : "这个对象不是从素材放上来的，画面不能在这里转。";
+                hint = TurnAllowed(Selected.Value) ? "画面转 90°：箭头不动，画面在箭头下顺时针转 90°，宽高互换。" : TurnWhyNot?.Invoke(Selected.Value) ?? "这里画面不能转。";
             }
             else if (f is not null && OnArrow(f, p)) c = Cursors.Hand;
             else if (f is not null && CornerAt(f, p) is not null) c = Cursors.SizeNWSE;
@@ -696,6 +699,22 @@ public sealed class DiscCanvas : Control
     // ---- drawing -------------------------------------------------------------------------------------------
     Bitmap? layer;
     string layerKey = "";
+    // 管住纠错字节: where the solved rows go, a picture of the disc from -rowsExtent to rowsExtent mm
+    Bitmap? rowsImage;
+    double rowsExtent;
+    int rowsVersion;
+
+    /// <summary>Lay the picture of the solved rows over the disc (null: take it away).</summary>
+    public void SetRows(Bitmap? image, double extentMm)
+    {
+        rowsImage?.Dispose();
+        rowsImage = image;
+        rowsExtent = extentMm;
+        rowsVersion++;
+        Invalidate();
+    }
+
+    internal bool HasRows => rowsImage is not null;
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -715,7 +734,11 @@ public sealed class DiscCanvas : Control
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) layer?.Dispose();
+        if (disposing)
+        {
+            layer?.Dispose();
+            rowsImage?.Dispose();
+        }
         base.Dispose(disposing);
     }
 
@@ -739,7 +762,7 @@ public sealed class DiscCanvas : Control
         int? cropped = crop?.Index;
         string key = string.Join("|", size.Width, size.Height, zoom, pan.X, pan.Y, Ring.Inner, Ring.Outer, Document?.Revision ?? -1,
                                  Document?.GetHashCode() ?? 0, Pictures.Version, dragged ?? -1, live ?? -2, cropped ?? -1,
-                                 live == -1 ? Pictures.TrialVersion : 0, LevelsKey(n),
+                                 live == -1 ? Pictures.TrialVersion : 0, LevelsKey(n), rowsVersion,
                                  string.Join(",", pending.Select(kv => $"{kv.Key}:{kv.Value.Frame}")));
         if (layer is null || layer.Size != size || key != layerKey)
         {
@@ -826,6 +849,15 @@ public sealed class DiscCanvas : Control
             if (frames[k] is { } f) DrawPicture(g, k, f, interactive, dim: true);
         for (int k = 0; k < n; k++)
             if (frames[k] is { } f) DrawOutline(g, k, f, selected: false);
+        if (rowsImage is not null)                          // 管住纠错字节: the solved rows, over the background
+        {
+            var a = ToScreen(-rowsExtent, rowsExtent);
+            var b = ToScreen(rowsExtent, -rowsExtent);
+            var mode = g.InterpolationMode;
+            g.InterpolationMode = InterpolationMode.Bilinear;
+            g.DrawImage(rowsImage, RectangleF.FromLTRB(a.X, a.Y, b.X, b.Y));
+            g.InterpolationMode = mode;
+        }
     }
 
     PointF[] Parallelogram(Frame f)
@@ -990,8 +1022,9 @@ public sealed class DiscCanvas : Control
             using var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             using var label = new SolidBrush(Theme.SectionText);
             using var pill = new SolidBrush(Color.FromArgb(225, 255, 255, 255));
-            foreach (var (a, name) in Geo.BestArrows(f.CX, f.CY))
+            foreach (var (a, zh) in Geo.BestArrows(f.CX, f.CY))
             {
+                string name = Lang.T(zh);                                // drawn, not a control: translated here
                 var e = ToScreen(f.CX + r * Math.Cos(Geo.Radians(a)), f.CY + r * Math.Sin(Geo.Radians(a)));
                 g.DrawLine(dash, o, e);
                 var at = new PointF(e.X + (e.X - o.X) * 0.12f, e.Y + (e.Y - o.Y) * 0.12f);
@@ -1090,7 +1123,7 @@ public sealed class DiscCanvas : Control
     void DrawOverlay(Graphics g, Size size)
     {
         using var brush = new SolidBrush(Theme.OverlayText);
-        string mode = crop is not null ? " · 裁剪：拖黄色的边和角，Enter 或双击完成，Esc 取消" : "";
+        string mode = crop is not null ? " · 裁剪：Enter 或双击完成，Esc 取消" : "";
         g.DrawString(Lang.T($"缩放 {Py.Fixed(zoom * 100, 0)}% · 滚轮缩放 / 中键平移{mode}"), Theme.Small, brush, 12, size.Height - 28);
         float w = (float)(10 * Unit);
         if (w < size.Width / 2f)

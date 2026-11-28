@@ -208,14 +208,20 @@ class Response:
 
 # ---------------------------------------------------------------- geometry
 def tangential_u(X, Y, eye, lamp):
-    """u = (l + e) . t at canvas points, for an eye and a point lamp given as (x, y, z) in mm, z > 0 above the disc."""
-    X = np.asarray(X, dtype=np.float64)
-    Y = np.asarray(Y, dtype=np.float64)
-    r = np.hypot(X, Y)
-    g = np.zeros(X.shape + (2,))
+    """u = (l + e) . t at canvas points, for an eye and a point lamp given as (x, y, z) in mm, z > 0 above the disc.
+    X, Y numpy, or cupy (the same steps on the graphics card)."""
+    if type(X).__module__.startswith("cupy"):
+        import cupy as xp
+    else:
+        xp = np
+    X = xp.asarray(X, dtype=xp.float64)
+    Y = xp.asarray(Y, dtype=xp.float64)
+    r = xp.hypot(X, Y)
+    g = xp.zeros(X.shape + (2,))
     for q in (eye, lamp):
-        dx, dy, dz = q[0] - X, q[1] - Y, q[2]
-        n = np.sqrt(dx * dx + dy * dy + dz * dz)
+        qx, qy, dz = (q[0], q[1], q[2]) if xp is np else (float(q[0]), float(q[1]), float(q[2]))
+        dx, dy = qx - X, qy - Y
+        n = xp.sqrt(dx * dx + dy * dy + dz * dz)
         g[..., 0] += dx / n
         g[..., 1] += dy / n
     return (g[..., 0] * Y - g[..., 1] * X) / r

@@ -54,7 +54,7 @@ public sealed partial class MainForm
             canvas.SetRing(o["inner_mm"]!.GetValue<double>(), o["outer_mm"]!.GetValue<double>());
             ringFor = cal;
         }
-        catch (EngineError e) { Status("可记录区域没问到，先按标称的画：" + e.Message); }
+        catch (EngineError e) { Status("可刻录范围没问到，先按标称的画：" + e.Message); }
         catch (Exception e) { Fault(e); }
     }
 
@@ -101,7 +101,7 @@ public sealed partial class MainForm
         ringFor = null;
         ShowDocument(HoloDocument.CreateNew(NewProjectPath(), doc.Data["calibration"]));       // the calibration goes on
         shelf.ShowProjectMaterials();
-        Status("新建了一个空工程。把素材放进左边的素材架，再拖到盘上。");
+        Status("新建了一个空工程。");
     }
 
     /// <summary>The start window (StudioDialogs.Start): a new project with the calibration chosen there, a project
@@ -116,7 +116,7 @@ public sealed partial class MainForm
             ringFor = null;
             ShowDocument(HoloDocument.CreateNew(NewProjectPath(), cal));
             shelf.ShowProjectMaterials();
-            Status("标定已应用。把素材放进左边的素材架，再拖到盘上。");
+            Status(choice.Which is { Length: > 0 } which ? $"标定已应用：{which}。" : "标定已应用。");   // which calibration it is
         }
     }
 
@@ -166,7 +166,7 @@ public sealed partial class MainForm
         settings.Remember(d.Path!);
         FillRecent();
         shelf.ShowProjectMaterials();
-        Status($"打开了 {d.Path}（{d.Count} 个对象）。");
+        Status($"打开了 {d.Path}，{d.Count} 个对象。");
         return true;
     }
 
@@ -241,8 +241,8 @@ public sealed partial class MainForm
     /// <summary>Why a file could not be written, in plain words (the .NET text is English).</summary>
     static string PlainIoError(Exception e, string path) => e switch
     {
-        UnauthorizedAccessException => $"没有权限写 {path}（文件可能是只读的，或者这个文件夹不让写）。",
-        DirectoryNotFoundException => $"找不到 {Path.GetDirectoryName(path)} 这个文件夹（盘可能拔掉了）。",
+        UnauthorizedAccessException => $"没有权限写 {path}：文件可能是只读的，或者这个文件夹不让写。",
+        DirectoryNotFoundException => $"找不到 {Path.GetDirectoryName(path)} 这个文件夹，盘可能拔掉了。",
         PathTooLongException => $"{path} 这个路径太长了，换一个短一点的位置。",
         IOException io when (io.HResult & 0xFFFF) is 32 or 33 => $"{path} 正被别的程序占着，关掉它再存。",
         IOException io when (io.HResult & 0xFFFF) is 112 or 39 => "盘上没有地方了。",
@@ -259,7 +259,7 @@ public sealed partial class MainForm
             string path = p;
             recentMenu.DropDownItems.Add(Item(path, Keys.None, () => Open(path)));
         }
-        if (there.Count == 0) recentMenu.DropDownItems.Add(new ToolStripMenuItem("（没有）") { Enabled = false });
+        if (there.Count == 0) recentMenu.DropDownItems.Add(new ToolStripMenuItem("没有") { Enabled = false });
     }
 
     internal IEnumerable<string> RecentShown => recentMenu.DropDownItems.OfType<ToolStripMenuItem>().Where(i => i.Enabled).Select(i => i.Text ?? "");
@@ -286,7 +286,7 @@ public sealed partial class MainForm
                 Tell("正在刻录，等刻完再关。", AppName);
                 return;
             }
-            if (engine.Exporting && Ask("正在导出 ISO。现在关会中断导出，要关吗？", AppName, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            if (engine.Exporting && Ask("正在生成 ISO。现在关会中断生成，要关吗？", AppName, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             if (!await ConfirmLeaveAsync()) return;
             RememberWindow();
             leaving = true;
@@ -327,7 +327,7 @@ public sealed partial class MainForm
         bool together = false;
         bool images = files.All(p => ImageExt.Contains(Path.GetExtension(p).ToLowerInvariant()));
         if (images && files.Length > 1)
-            together = Ask($"这 {files.Length} 张图片要作为一段序列（同一个对象的各帧）吗？\n\n选“否”就各自作为一张图片。", "导入素材", MessageBoxButtons.YesNo) == DialogResult.Yes;
+            together = Ask($"这 {files.Length} 张图片要作为同一个对象的各帧吗？\n\n选“否”就各自作为一张图片。", "导入素材", MessageBoxButtons.YesNo) == DialogResult.Yes;
         shelf.AddFiles(files, together);
     }
 

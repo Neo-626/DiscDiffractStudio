@@ -166,13 +166,15 @@ public static class HoloBurn
             r.Stage = "media check";
             if (!(bool)format.IsRecorderSupported(recorder)) throw new InvalidOperationException("the recorder is not supported by the IMAPI2 data format");
             if (!(bool)format.IsCurrentMediaSupported(recorder)) throw new InvalidOperationException("the loaded disc is not supported");
-            bool dvdMinusR = false;
-            foreach (object p in (Array)recorder.CurrentProfiles) if (Convert.ToInt32(p) == 0x11) dvdMinusR = true;
+            // the drive's current profiles must say DVD-R (0x11) when it lists any; some drives now and then list
+            // none for a blank DVD-R, and then the media type alone decides
+            bool dvdMinusR = false, anyProfile = false;
+            foreach (object p in (Array)recorder.CurrentProfiles) { anyProfile = true; if (Convert.ToInt32(p) == 0x11) dvdMinusR = true; }
             r.MediaType = Convert.ToInt32(format.CurrentPhysicalMediaType);
             r.MediaStatusBefore = Convert.ToInt32(format.CurrentMediaStatus);
             r.FreeSectorsBefore = Convert.ToInt64(format.FreeSectorsOnMedia);
             r.TotalSectorsBefore = Convert.ToInt64(format.TotalSectorsOnMedia);
-            if (r.MediaType != 9 || !dvdMinusR) throw new InvalidOperationException("a single-layer DVD-R (profile 0x11) is required");
+            if (r.MediaType != 9 || (anyProfile && !dvdMinusR)) throw new InvalidOperationException("a single-layer DVD-R (profile 0x11) is required");
             if ((r.MediaStatusBefore & 2) == 0) throw new InvalidOperationException("the disc is not blank; nothing was written");
             if (r.FreeSectorsBefore < sectors) throw new InvalidOperationException("the disc has " + r.FreeSectorsBefore + " free sectors, the image needs " + sectors);
 
@@ -259,6 +261,11 @@ $format = New-Object -ComObject IMAPI2.MsftDiscFormat2Data
 $format.Recorder = $recorder
 $format.ClientName = "dvd-hologram"
 $profiles = @($recorder.CurrentProfiles | ForEach-Object { [int]$_ })
+# some drives list no current profile for a moment after a disc goes in: ask a few more times
+for ($try = 0; $profiles.Count -eq 0 -and $try -lt 5; $try++) {
+    Start-Sleep -Milliseconds 600
+    $profiles = @($recorder.CurrentProfiles | ForEach-Object { [int]$_ })
+}
 $speeds = @($format.SupportedWriteSpeedDescriptors | ForEach-Object { [pscustomobject]@{ SectorsPerSecond = [int]$_.WriteSpeed; PureCav = [bool]$_.RotationTypeIsPureCAV } })
 $medium = [pscustomobject]@{
     PhysicalMediaType = [int]$format.CurrentPhysicalMediaType
@@ -282,7 +289,8 @@ $sectors = $bytes / 2048
 $speed = $speeds | Where-Object { [math]::Abs($_.SectorsPerSecond / 676.37 - $SpeedX) -lt 0.05 } | Select-Object -First 1
 $problems = @()
 if ($bytes % 2048 -ne 0 -or $sectors % 16 -ne 0) { $problems += "image is not a whole number of ECC blocks" }
-if ($medium.PhysicalMediaType -ne 9 -or $profiles -notcontains 0x11) { $problems += "the disc is not a DVD-R (profile 0x11)" }
+# media type 9 is a single-layer DVD-R; the profiles, when the drive lists any, must say so too (none listed: the type decides)
+if ($medium.PhysicalMediaType -ne 9 -or ($profiles.Count -gt 0 -and $profiles -notcontains 0x11)) { $problems += "the disc is not a DVD-R (profile 0x11)" }
 if (($medium.Status -band 2) -eq 0 -or -not $medium.PhysicallyBlank -or $medium.NextWritable -ne 0) { $problems += "the disc is not blank" }
 if ($medium.FreeSectors -lt $sectors) { $problems += "the disc has $($medium.FreeSectors) free sectors, the image needs $sectors" }
 if (-not $speed) { $problems += "the disc does not offer a $SpeedX x write speed" }

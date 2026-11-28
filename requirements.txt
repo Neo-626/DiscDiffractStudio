@@ -1,6 +1,7 @@
 numpy>=1.24
 scipy>=1.10
-pillow>=9.0          # pictures, previews
-imageio-ffmpeg>=0.5  # importing video (brings its own ffmpeg)
-onnxruntime>=1.20    # one photograph made into a stereo pair (the model: scripts/fetch_models.py)
-pyinstaller>=6.0     # packaging the engine (scripts/build_engine.py)
+pillow>=9.0             # pictures, previews
+imageio-ffmpeg>=0.5     # importing video (brings its own ffmpeg)
+onnxruntime-gpu>=1.20   # cut-out and depth models (downloaded by the program)
+cupy-cuda13x>=14.0      # NVIDIA graphics card: 3D models, stripe-free writing, parity steering, faster ISO generation
+pyinstaller>=6.0        # packaging the engine (scripts/build_engine.py)

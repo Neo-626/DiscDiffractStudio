@@ -48,8 +48,8 @@ def physical_cores():
 def default_jobs():
     """Worker processes when the caller does not say: one per processor core.
 
-    Measured on the i9-12900K this was written on (8 cores, 16 logical processors): 8 processes are the
-    fastest, 6 and 10 are 8 to 15 % slower, and 16 are slower than 4. The work is numpy on arrays that
+    On a CPU of 8 cores and 16 logical processors, 8 processes are the fastest, 6 and 10 are 8 to 15 %
+    slower, and 16 are slower than 4. The work is numpy on arrays that
     do not fit the cores' own caches, so a second process on the same core only gets in the way."""
     logical = os.cpu_count() or 1
     return max(1, physical_cores() or logical)
@@ -61,6 +61,36 @@ def resolve_jobs(jobs):
     if jobs < 1:
         raise ValueError("jobs: a positive number of processes, or 0 for automatic")
     return jobs
+
+
+def available_memory():
+    """Bytes of physical memory free now, or None where it cannot be told."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = _MS()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return int(ms.ullAvailPhys)
+            return None
+        return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def jobs_for_memory(jobs, bytes_per_worker, share=0.6):
+    """At most `jobs` worker processes, and no more than fit into `share` of the free memory when each of them
+    holds `bytes_per_worker` (a layout's per-cell arrays: every worker gets its own copy). At least 1."""
+    free = available_memory()
+    if free is None or bytes_per_worker <= 0:
+        return jobs
+    return max(1, min(jobs, int(share * free // bytes_per_worker)))
 
 
 def add_jobs_argument(parser):

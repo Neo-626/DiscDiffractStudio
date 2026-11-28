@@ -42,9 +42,11 @@ def new_tally():
             "variants": set()}
 
 
-def chain_check(layout, codes, psn, tally=None, q=None):
+def chain_check(layout, codes, psn, tally=None, q=None, skip=None):
     """Check one ECC block. codes: (16, 2048) from the layout; psn: of its first sector.
-    q: the bytes actually written (default: what the layout makes of the codes). Returns (tally, levels, q, lit)."""
+    q: the bytes actually written (default: what the layout makes of the codes). skip: (16, 2048) bool, bytes that are
+    not the layout's (dvdgrating.holo wrote them; checked there): left out of the code-word tally.
+    Returns (tally, levels, q, lit)."""
     global _CENTRES
     if _CENTRES is None:
         _CENTRES = dc.payload_channel_center(np.arange(16)[:, None], np.arange(dc.PAYLOAD_BYTES)[None, :])
@@ -68,21 +70,26 @@ def chain_check(layout, codes, psn, tally=None, q=None):
     n_tr = csum[_CENTRES + 8] - csum[_CENTRES - 8]
     want_tr = expected_transitions()[q]
     single = ~lit & (want_tr >= 0)
+    if skip is not None:
+        single &= ~np.asarray(skip).reshape(single.shape)
     tally["single_words"] += int(single.sum())
     tally["single_mismatch"] += int(np.count_nonzero(n_tr[single] != want_tr[single]))
-    if not lit.any():
+    # the stretches checked: the layout's own, not those dvdgrating.holo searched again (a picture written the C' way
+    # shares ECC blocks with the pictures around it, and its searched bytes are not stretches of theirs)
+    runs = lit if skip is None else lit & ~np.asarray(skip).reshape(lit.shape)
+    if not runs.any():
         return tally, levels, q, lit
-    tally["variants"] |= {int(c) - STRING_CODE for c in np.unique(codes[lit])}
-    for s in np.flatnonzero(lit.any(axis=1)):
+    tally["variants"] |= {int(c) - STRING_CODE for c in np.unique(codes[runs])}
+    for s in np.flatnonzero(runs.any(axis=1)):
         p = 0
         while p < dc.PAYLOAD_BYTES:
-            if not lit[s, p]:
+            if not runs[s, p]:
                 p += 1
                 continue
             a = p
             g = (int(codes[s, a]) - STRING_CODE) // VARIANTS
             p += 1
-            while (p < dc.PAYLOAD_BYTES and lit[s, p] and not _FRAME_START[p]
+            while (p < dc.PAYLOAD_BYTES and runs[s, p] and not _FRAME_START[p]
                    and (int(codes[s, p]) - STRING_CODE) // VARIANTS == g):
                 p += 1
             data = layout._tab[int(codes[s, a]) - STRING_CODE][:p - a]

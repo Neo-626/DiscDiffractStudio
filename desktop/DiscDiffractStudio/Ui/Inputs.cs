@@ -15,7 +15,7 @@ public class NumberBox : NumericUpDown
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     public bool WrapAngle { get; init; }
 
-    /// <summary>The user changed the value (not raised for values the program shows).</summary>
+    /// <summary>The value was edited in the field (not raised for values the program shows).</summary>
     public event Action? Committed;
 
     public NumberBox(decimal min, decimal max, int decimals, decimal step)
@@ -35,7 +35,7 @@ public class NumberBox : NumericUpDown
         if (!quiet) Committed?.Invoke();
     }
 
-    /// <summary>A value from the project: shown without counting as the user's (and not while the user types in it).</summary>
+    /// <summary>A value from the project: shown without counting as an edit (and not while the field is being typed in).</summary>
     public void Show(double v)
     {
         if (ContainsFocus && UserEdit) return;
@@ -301,7 +301,7 @@ public sealed class AdjustmentSlider : UserControl
         finally { syncing = false; }
     }
 
-    /// <summary>A value from the project (not while the user is dragging the slider).</summary>
+    /// <summary>A value from the project (not while the slider is being dragged).</summary>
     public void SetValue(double v)
     {
         if (track.Held) return;

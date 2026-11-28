@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import traceback
@@ -27,9 +28,10 @@ WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 PREVIEW_PX = 220
 SLOT_PRESETS = {12: ("stereo", "animation", "color", "single", "chart"), 6: ("stereo", "animation", "color", "single", "chart"),
                 3: ("flip", "colorflip", "animation", "single"), 9: ("flip", "colorflip", "animation", "single")}
-PRESET_NAMES = {"stereo": "立体（左右眼两张图）", "animation": "黑白动画（2 到 8 帧）", "color": "彩色动画（实验性，2 到 6 帧）",
-                "flip": "黑白两帧切换", "colorflip": "彩色两帧切换（实验性）", "single": "单张图", "chart": "测试图"}
-EDITABLE = ("name", "slot", "brightness", "mask_edges", "crop", "converge", "sampling", "design", "eye_distance_mm")
+PRESET_NAMES = {"stereo": "立体", "animation": "黑白动画", "color": "彩色动画",
+                "flip": "黑白两帧切换", "colorflip": "彩色两帧切换", "single": "单张图", "chart": "测试图"}
+EDITABLE = ("name", "slot", "brightness", "mask_edges", "crop", "converge", "sampling", "design", "eye_distance_mm",
+            "track_stagger", "c_write", "spin_ways")
 # "period_range": "wide" on an object: the widest carrier range the channel code writes (experimental). Fewer
 # frames mix in one eye and fewer lie between the eyes: less smear, less depth.
 # A wide colour object always writes 9 carriers, whatever number of frames it has (spread over them).
@@ -40,10 +42,13 @@ COLOR_FRAMES = {"standard": 6, "wide": 9}         # the most frames a colour obj
 # where an object sits: the page sends {"center_mm", "size_mm", "rotation"} or {"center_mm", "size_mm", "arrow_deg"}
 # and these keys are written from it
 PLACE_KEYS = ("slot", "center_mm", "size_mm", "radius_mm", "rotation", "drawn_for", "arrow_deg", "cell_mm")
-COARSE_FROM_MM = 60.0            # an object longer than this gets cells of 0.1 mm (four times fewer of them)
+COARSE_FROM_MM = 60.0            # unused
+FLOAT_CELL_MM = 0.025            # cell size of 人物浮动 objects
+NEW_CELL_MM = 0.025              # cell size of every newly placed object
 VIEW_PRESETS = {"sideways": SLOT_PRESETS[12], "upright": SLOT_PRESETS[3]}
-REIMPORT_KEYS = ("preset", "count", "first", "last", "flip_vertical", "turn", "pick", "depth3d")   # changes that take the frames again
+REIMPORT_KEYS = ("preset", "count", "first", "last", "flip_vertical", "turn", "pick", "depth3d", "float", "model")   # changes that take the frames again
 _KEEP = object()                 # update_object: "leave the convergence as the other rules make it"
+REDRAW_RATIO = 1.15              # a drawn 3D model's preview frames are drawn again when its size moved further than this
 
 
 def _crop_key(crop):
@@ -89,9 +94,9 @@ def placed(obj, place):
         else:
             turn = int(place.get("rotation") or 0) % 360
     except (KeyError, TypeError, ValueError):
-        raise ApiError("位置要给出中心和尺寸（mm）。") from None
+        raise ApiError("位置要给出中心和尺寸，单位毫米。") from None
     if not (2.0 <= w <= 130.0 and 2.0 <= h <= 130.0 and abs(cx) <= 90.0 and abs(cy) <= 90.0) or (arrow is None and turn not in presets.ROTATIONS):
-        raise ApiError("尺寸要在 2 到 130 mm 之间，中心不能离开盘面，朝向是 0、90、180 或 270 度（或者给箭头角度）。")
+        raise ApiError("尺寸要在 2 到 130 mm 之间，中心不能离开盘面，朝向只能是 0、90、180、270 度或者给箭头角度。")
     w, h = round(w * 10) / 10, round(h * 10) / 10
     cell = obj.get("cell_mm")
     for k in PLACE_KEYS:
@@ -107,30 +112,83 @@ def placed(obj, place):
         obj["arrow_deg"] = arrow
     elif turn:
         obj["rotation"] = turn
-    if max(w, h) > COARSE_FROM_MM:
-        obj["cell_mm"] = max(0.1, float(cell or 0.0))
-    elif cell not in (None, 0.1):
+    # the object keeps its cells wherever it goes and whatever its size (the window's checks build large objects
+    # coarser by themselves, studio.model.check_cell)
+    if cell is not None:
         obj["cell_mm"] = cell
+    return float_cell(obj)
+
+
+def float_cell(obj):
+    """人物浮动 is written on cells of FLOAT_CELL_MM, unless the object has cells of its own. `obj` is changed in
+    place, and returned."""
+    src = obj.get("source")
+    if isinstance(src, dict) and isinstance(src.get("float"), dict) and obj.get("cell_mm") in (None, presets.CELL):
+        obj["cell_mm"] = FLOAT_CELL_MM
     return obj
 
 
-def _eye_distance(value):
+def _c_write_auto(obj):
+    """"c_write": "auto": the object gets 无横纹写法 when its effect can have it (立体, 黑白动画 and what is made into
+    them, turned left and right, no colour) and this computer has a graphics card for it. Without a card nothing is
+    set and the object is written turn by turn (export.export_layout does the same for a c_write project)."""
+    # switched off by hand, "c_write" is false and stays so
+    if "model" in obj or "c_write" in obj or presets.c_write_problem(obj) is not None:
+        return
+    from . import gpu
+    if gpu.card() is not None:
+        obj["c_write"] = True
+
+
+def _model_aspect(obj):
+    """A 3D model keeps the shape of its views (the window places it with its own default box): the picture's height
+    as placed, its width from the views' framing (size_mm is the picture's own, upright, size). An object without
+    size_mm has the default SIZE: the window's box for a model is that square, and placed() leaves it out."""
+    model = obj.get("model")
+    if not isinstance(model, dict):
+        return
+    w_px, h_px = model["framing"]["size_px"]
+    try:
+        p = Place(obj)
+    except ProjectError:
+        return
+    h = float(p.own_size[1])
+    w = round(h * w_px / h_px, 3)
+    sideways = p.quarter % 2 and obj.get("arrow_deg") is None      # "size_mm" is then the canvas box, turned
+    obj["size_mm"] = [h, w] if sideways else [w, h]
+
+
+def _eye_distance(value, model=False):
     """A viewing distance asked for, in mm: None for none or 50 cm (what every object is designed for anyway), else
-    the number rounded to 0.1 mm; ApiError outside EYE_DISTANCE_RANGE."""
+    the number rounded to 0.1 mm; ApiError outside EYE_DISTANCE_RANGE (a 3D model: MODEL_EYE_DISTANCE_RANGE)."""
     if value in (None, ""):
         return None
     try:
         d = round(float(value), 1)
     except (TypeError, ValueError):
         d = float("nan")
-    lo, hi = presets.EYE_DISTANCE_RANGE
+    lo, hi = presets.MODEL_EYE_DISTANCE_RANGE if model else presets.EYE_DISTANCE_RANGE
     if isinstance(value, bool) or not lo <= d <= hi:
         raise ApiError(f"观看距离要在 {lo / 10:g} 到 {hi / 10:g} 厘米之间。")
     return None if abs(d - presets.EYE_DISTANCE_MM) < 1e-9 else d
 
 
+def track_stagger_fits(obj):
+    """Whether "track_stagger" (沿轨道错开, experimental) can be on for this object: its views alternate by track
+    (not the chart's cells) and it carries no tint (presets.build_object refuses it otherwise)."""
+    preset = obj.get("preset")
+    return (preset != "chart" and not obj.get("tint")
+            and obj.get("interleave", "cells" if preset == "chart" else "tracks") == "tracks")
+
+
 def period_range(obj):
-    """"standard", "wide" or "custom": which carrier range an object uses (None for presets without the choice)."""
+    """"standard", "wide" or "custom": which carrier range an object uses (None for presets without the choice).
+    A 3D model: "default" (20.4T..7.5T) or "full" (presets.MODEL_BANDS), "custom" when the file gives its own."""
+    if isinstance(obj.get("model"), dict):
+        if obj.get("periods") is not None:
+            return "custom"
+        band = obj["model"].get("band") or "default"
+        return band if band in presets.MODEL_BANDS else "custom"
     if obj.get("preset") not in WIDE:
         return None
     if obj.get("periods") is None:
@@ -329,13 +387,15 @@ class Editor:
 
     # ---- objects --------------------------------------------------------------------------------
     def _free_name(self, wanted=None):
+        """The name a new object gets: 图1, 图2 …, the first number not used (the window
+        sends 图n / Picture n itself)."""
         used = set(self.project.names())
         if wanted and wanted not in used:
             return wanted
-        for k in range(26):
-            if chr(65 + k) not in used:
-                return chr(65 + k)
-        return f"O{len(used) + 1}"
+        k = 1
+        while f"图{k}" in used:
+            k += 1
+        return f"图{k}"
 
     def _source_path(self, m):
         s = m["source"]
@@ -344,8 +404,15 @@ class Editor:
     def _import(self, m, spec, name):
         """An object from a shelf entry and what the page asked for."""
         preset = spec.get("preset")
-        if preset == "stereo" and (spec.get("depth3d") or int(m["frames"]) < 2):
+        if m.get("kind") == "model" or isinstance(spec.get("model"), dict):   # a 3D model: before anything that takes pictures
+            return self._import_model(m, spec, name)
+        # one photograph made 立体 (an animation when it has more than two views)
+        if (preset == "stereo" and (spec.get("depth3d") or int(m["frames"]) < 2)
+                or preset == "animation" and isinstance(spec.get("depth3d"), dict)):
             return self._import_depth3d(m, spec, name)
+        # 人物浮动 (an 黑白动画, or a 彩色动画 when its background is in colour)
+        if preset in ("animation", "color") and isinstance(spec.get("float"), dict):
+            return self._import_float(m, spec, name)
         tint = None
         if spec.get("tint") and spec["tint"].get("material"):
             tm = self.material(spec["tint"]["material"])
@@ -362,8 +429,8 @@ class Editor:
                 raise ApiError(str(e)) from None
             most = COLOR_FRAMES["wide" if spec.get("wide") else "standard"]
             if preset == "color" and not 1 <= len(pick) <= most:
-                raise ApiError(f"彩色动画要 2 到 {most} 帧" + ("（载波范围是“加宽”）" if spec.get("wide") else "（载波范围选“加宽”时最多 9 帧）")
-                               + f"，选了 {len(pick)} 帧。")
+                raise ApiError(f"彩色动画最多 {most} 帧，选了 {len(pick)} 帧。"
+                               + ("" if spec.get("wide") else "载波范围选“加宽”时最多 9 帧。"))
         try:
             obj = importer.import_object(m["source"], preset, self.project.base, int(spec.get("slot", 12)),
                                          spec.get("count") or None, int(spec.get("first") or 0),
@@ -407,26 +474,36 @@ class Editor:
             for k in PLACE_KEYS:
                 obj.pop(k, None)
             obj.update(where)
+            _model_aspect(obj)
+        float_cell(obj)
+        if obj.get("preset") != "chart":
+            obj.setdefault("cell_mm", NEW_CELL_MM)
+        if obj.get("preset") == "animation":             # frames chosen by position where the periods stop
+            obj["frames_by_place"] = True
+        if spec.get("c_write") == "auto":                 # the window's default (see _c_write_auto)
+            _c_write_auto(obj)
         self.project.objects.append(obj)
         self.touch()
         index = len(self.project.objects) - 1
-        if obj.get("preset") != "chart" and not spec.get("no_auto_adjust"):
-            self._brighten_if_dark(index)
+        if obj.get("preset") != "chart" and not spec.get("no_auto_adjust") and "model" not in obj:
+            self._brighten_if_dark(index)          # (a 3D model's brightness is its exposure: the hologram ignores picture adjustments)
         return self.state(index)
 
     def _import_depth3d(self, m, spec, name):
         """立体 from one photograph: its depth estimated, two views made from it (depth3d.py). spec["depth3d"]:
-        {"depth_mm": total depth in front of and behind the disc}; the default when it is not given."""
+        {"depth_mm": total depth in front of and behind the disc, "frames": how many views (2: the left / right pair;
+        3 to 255: a 黑白动画 of views for eyes in a row)}; the defaults when they are not given."""
         from . import depth3d
         d3 = spec.get("depth3d") if isinstance(spec.get("depth3d"), dict) else {}
         depth_mm = d3.get("depth_mm", depth3d.DEFAULT_DEPTH_MM)
+        n = d3.get("frames", 2)
         turn = int(spec.get("turn") or 0) % 360
         # the viewing distance: the disparity is made for it, and the pair is built for it
         distance = _eye_distance(spec.get("eye_distance_mm"))
         try:
             obj = depth3d.import_object(m["source"], self.project.base, depth_mm,
                                         tuple(float(v) for v in (spec.get("size_mm") or presets.SIZE)), turn, name,
-                                        int(spec.get("slot", 12)), distance_mm=distance or presets.EYE_DISTANCE_MM)
+                                        int(spec.get("slot", 12)), distance_mm=distance or presets.EYE_DISTANCE_MM, frames=n)
         except ProjectError as e:
             raise ApiError(str(e)) from None
         except OSError as e:
@@ -435,12 +512,123 @@ class Editor:
             obj["crop"] = [float(v) for v in spec["crop"]]
         obj["source"] = {"path": self._source_path(m), "count": 1, "first": int(spec.get("first") or 0), "last": None,
                          "flip_vertical": False, "converge": None, "depth3d": {"depth_mm": float(depth_mm)}}
+        if n != 2:
+            obj["source"]["depth3d"]["frames"] = int(n)
         if turn:
             obj["source"]["turn"] = turn
         if distance is not None:
             obj["eye_distance_mm"] = distance
         if spec.get("brightness") not in (None, "", 1, 1.0):
             obj["brightness"] = float(spec["brightness"])
+        return obj
+
+    def _import_float(self, m, spec, name):
+        """人物浮动 from one picture: its figure cut out with the strokes painted on it, eight frames in which the
+        background slides behind the figure (cutout.py), given to the 黑白动画. spec["float"]: {"strokes": the strokes,
+        "depth_mm": how far the background lies behind the figure, "turn" / "flip_vertical": how the picture was
+        turned when the strokes were painted}."""
+        from . import cutout
+        fl = spec["float"]
+        depth_mm = fl.get("depth_mm", cutout.DEFAULT_DEPTH_MM)
+        n = fl.get("frames", cutout.FRAMES)
+        turn = int(spec.get("turn") or 0) % 360
+        flip = bool(spec.get("flip_vertical"))
+        painted = {"turn": int(fl.get("turn", turn)) % 360, "flip_vertical": bool(fl.get("flip_vertical", flip))}
+        distance = _eye_distance(spec.get("eye_distance_mm"))
+        ok, why = cutout.available()
+        if not ok:
+            raise ApiError(why)
+        try:
+            strokes = cutout.check_strokes(fl.get("strokes") or [])
+            figure = cutout.figure_kind(fl.get("figure"))
+            background = cutout.figure_kind(fl.get("background"), "背景")
+            obj = cutout.import_object(m["source"], self.project.base, strokes, depth_mm,
+                                       tuple(float(v) for v in (spec.get("size_mm") or presets.SIZE)), turn, flip, name,
+                                       int(spec.get("slot", 12)), distance_mm=distance or presets.EYE_DISTANCE_MM,
+                                       painted=painted, figure=figure, frames=n, background=background)
+        except ProjectError as e:
+            raise ApiError(str(e)) from None
+        except OSError as e:
+            raise ApiError(f"读不了这张图：{e}") from None
+        if spec.get("crop"):
+            obj["crop"] = [float(v) for v in spec["crop"]]
+        if spec.get("mask_edges") is not None:
+            obj["mask_edges"] = spec["mask_edges"]
+        obj["source"] = {"path": self._source_path(m), "count": 1, "first": 0, "last": None, "flip_vertical": flip,
+                         "converge": None, "float": {"depth_mm": float(depth_mm), "strokes": strokes, **painted}}
+        if figure != "bw":                                 # 人物彩色 (no entry: black and white)
+            obj["source"]["float"]["figure"] = figure
+        if background != "bw":                             # 背景彩色
+            obj["source"]["float"]["background"] = background
+        if int(n) != cutout.FRAMES:                        # another number of frames than 8
+            obj["source"]["float"]["frames"] = int(n)
+        if turn:
+            obj["source"]["turn"] = turn
+        if distance is not None:
+            obj["eye_distance_mm"] = distance
+        if spec.get("brightness") not in (None, "", 1, 1.0):
+            obj["brightness"] = float(spec["brightness"])
+        return obj
+
+    def _import_model(self, m, spec, name):
+        """A 3D model (dvdgrating.model3d): the true hologram from the model, its views along the arc as a 黑白动画 for
+        the preview. spec["model"]: {"arc": the camera arc (model3d.arc), "frame": the animation frame or None,
+        "hidden": part names left out or None (the model's own guess)}; the default arc when none is given."""
+        from .model3d import scene, views
+        if m.get("kind") != "model":
+            raise ApiError("“3D 模型”要用一个 .glb 模型文件。")
+        # its views are rendered upright along the arc: a picture turn (画面转 90°) would be lost here, and the swapped
+        # box would only shrink it (_model_aspect keeps the new, shorter height)
+        if int(spec.get("turn") or 0) % 360:
+            raise ApiError("3D 模型的朝向由弧线定，画面不能转 90°；要换朝向就改观看方向，或在“选弧线…”里改轴。")
+        ms = spec.get("model") if isinstance(spec.get("model"), dict) else {}
+        frame = ms.get("frame")
+        if frame is not None:
+            try:
+                frame = int(frame)
+            except (TypeError, ValueError):
+                raise ApiError("模型的帧要是整数。") from None
+        hidden = ms.get("hidden")
+        source = m["source"]
+        try:
+            model = scene.open_model(source, frame)
+        except scene.ModelError as e:
+            raise ApiError(str(e)) from None
+        arc = ms.get("arc") or model.info(hidden)["default_arc"]
+        distance = _eye_distance(spec.get("eye_distance_mm"), model=True)
+        size = spec.get("size_mm") or presets.SIZE
+        lamp = presets.viewing_of({"viewing_all": self.project.data.get("viewing") or {}})["lamp_mm"]
+        # "drawing": {"tone", "line"} (model3d.toon): outlines and flat tones instead of the true hologram;
+        # its preview frames are drawn for the picture's size and crop (the lines are millimetres on the disc)
+        drawing = ms.get("drawing")
+        crop = [float(v) for v in spec["crop"]] if spec.get("crop") else None
+        band = ms.get("band") or None                      # the carrier range (presets.MODEL_BANDS; None: the default)
+        lighting = ms.get("lighting")                      # 选光照 (model3d.lighting; None: the default rig)
+        write = ms.get("write")                            # 二值全息 / 光栅拼接 (None: as its drawing says)
+        try:
+            obj, made = views.import_object(source, self.project.base, arc, frame, hidden, float(size[1]), name,
+                                            int(spec.get("slot", 12)), distance or presets.EYE_DISTANCE_MM, float(lamp),
+                                            drawing=drawing, size_mm=[float(size[0]), float(size[1])], crop=crop,
+                                            band=None if band == "default" else band, lighting=lighting, write=write)
+        except ProjectError as e:
+            raise ApiError(str(e)) from None
+        if crop:
+            obj["crop"] = crop
+        obj["source"] = {"path": self._source_path(m), "count": 1, "first": 0, "last": None, "flip_vertical": False,
+                         "converge": None, "model": {"arc": obj["model"]["arc"], "frame": frame, "hidden": obj["model"]["hidden"]}}
+        if obj["model"].get("drawing"):
+            obj["source"]["model"]["drawing"] = dict(obj["model"]["drawing"])
+        if obj["model"].get("band"):
+            obj["source"]["model"]["band"] = obj["model"]["band"]
+        if obj["model"].get("lighting"):
+            obj["source"]["model"]["lighting"] = json.loads(json.dumps(obj["model"]["lighting"]))
+        if obj["model"].get("write"):
+            obj["source"]["model"]["write"] = obj["model"]["write"]
+        if distance is not None:
+            obj["eye_distance_mm"] = distance
+        if spec.get("brightness") not in (None, "", 1, 1.0):
+            obj["brightness"] = float(spec["brightness"])
+        self.last_model = made
         return obj
 
     def _brighten_if_dark(self, index):
@@ -470,15 +658,42 @@ class Editor:
             raise ApiError(str(e)) from None
 
     def update_object(self, index, changes):
+        """Change fields of an object (_update_object). "c_write": "auto" with the changes (the window sends it with a
+        new effect): once they are made, the object gets 无横纹写法 when it can have it and has not (_c_write_auto)."""
+        changes = dict(changes)
+        auto = changes.get("c_write") == "auto"
+        if auto:
+            changes.pop("c_write")
+        out = self._update_object(index, changes)
+        if auto:
+            i, obj = self._object(index)
+            before = obj.get("c_write")
+            _c_write_auto(obj)
+            if obj.get("c_write") != before:
+                self.touch()
+                out = self.state(i)
+        return out
+
+    def _update_object(self, index, changes):
         """Change fields of an object. Changing the preset or the frames taken imports the object again from
         its source; the other fields are set as they are. "period_range": "standard" or "wide" sets the carrier
         range (a colour object keeps its frames when they fit: up to 6, or 9 with the wide range)."""
         index, obj = self._object(index)
         changes = dict(changes)
         wanted = changes.pop("period_range", None)
-        if wanted is not None:
+        src_m = obj.get("source").get("model") if isinstance(obj.get("source"), dict) else None
+        if wanted is not None and isinstance(src_m, dict):
+            # a 3D model: its band, in its source's "model" (the views are rendered again for the band's eyes);
+            # periods of the file's own go (wanted "model": _update drops the carrier-range keys)
+            if wanted not in presets.MODEL_BANDS:
+                raise ApiError("3D 模型的载波范围只有“默认”和“用满”两档。")
+            m = {**src_m, **(changes.get("model") or {})}
+            m["band"] = None if wanted == "default" else wanted
+            changes["model"] = m
+            wanted = "model"
+        elif wanted is not None:
             if wanted not in ("standard", "wide") or obj.get("preset") not in WIDE:
-                raise ApiError("周期范围只有“标准”和“加宽”两档，只用于黑白动画和彩色动画。")
+                raise ApiError("载波范围只有“标准”和“加宽”两档，只用于黑白动画和彩色动画。")
             # a colour object keeps its frames when they fit the new range (any number up to its carriers); only more
             # frames than the standard range writes are taken again, fewer and evenly (the window asks for the frames
             # first and sends "pick" with the change)
@@ -499,10 +714,65 @@ class Editor:
         # a stereo pair made from one photograph has its disparity made for its viewing distance: another distance makes
         # its two views again (the window asks first, it takes a few seconds)
         src0 = obj.get("source") if isinstance(obj.get("source"), dict) else {}
-        if ("eye_distance_mm" in changes and obj.get("preset") == "stereo" and isinstance(src0.get("depth3d"), dict)
+        if ("eye_distance_mm" in changes and obj.get("preset") in ("stereo", "animation") and isinstance(src0.get("depth3d"), dict)
                 and "depth3d" not in changes and "preset" not in changes):
             _eye_distance(changes["eye_distance_mm"])                      # a wrong number is refused before anything is made
             changes["depth3d"] = dict(src0["depth3d"])
+        # only its depth, or only its number of views: the rest of what it was made with stays
+        if isinstance(changes.get("depth3d"), dict) and isinstance(src0.get("depth3d"), dict):
+            changes["depth3d"] = {**src0["depth3d"], **changes["depth3d"]}
+        # the same for 人物浮动: how far its background slides is worked out for the viewing distance
+        if ("eye_distance_mm" in changes and obj.get("preset") == "animation" and isinstance(src0.get("float"), dict)
+                and "float" not in changes and "preset" not in changes):
+            _eye_distance(changes["eye_distance_mm"])
+            changes["float"] = dict(src0["float"])
+        # only its depth, or new strokes: the rest of what it was made with stays
+        if isinstance(changes.get("float"), dict) and isinstance(src0.get("float"), dict):
+            changes["float"] = {**src0["float"], **changes["float"]}
+        # a 3D model: only the true hologram; a new arc, frame or hidden parts (or viewing distance) renders its views again
+        if isinstance(src0.get("model"), dict):
+            if changes.get("preset") not in (None, "animation"):
+                raise ApiError("3D 模型的效果不能换；画法在“选画法…”里改。")
+            if changes.get("c_write") is False:
+                raise ApiError("3D 模型一定用无横纹写法，不能关掉。")
+            changes.pop("c_write", None)
+            if "eye_distance_mm" in changes and "model" not in changes:
+                _eye_distance(changes["eye_distance_mm"], model=True)
+                changes["model"] = dict(src0["model"])
+            if isinstance(changes.get("model"), dict):
+                changes["model"] = {**src0["model"], **changes["model"]}
+                if changes["model"].get("drawing") is None:        # "drawing": null = the realistic true hologram
+                    changes["model"].pop("drawing", None)
+                if changes["model"].get("band") in (None, "default"):   # the default carrier range is written as nothing
+                    changes["model"].pop("band", None)
+                from .model3d import lighting as lt               # so is the default lighting (选光照)
+                if lt.is_default(changes["model"].get("lighting")):
+                    changes["model"].pop("lighting", None)
+                else:
+                    try:
+                        changes["model"]["lighting"] = lt.checked(changes["model"]["lighting"])
+                    except ValueError as e:
+                        raise ApiError(str(e)) from None
+                # 二值全息 / 光栅拼接: kept only when the drawing does not say it (model3d.views.write_key)
+                from .model3d import views as mviews
+                try:
+                    w = mviews.write_key(changes["model"].get("write"), changes["model"].get("drawing"))
+                except ProjectError as e:
+                    raise ApiError(str(e)) from None
+                if w is None:
+                    changes["model"].pop("write", None)
+                else:
+                    changes["model"]["write"] = w
+                # only the way of writing changed: the preview frames are the same for both, nothing is made again
+                rest = lambda d: {k: v for k, v in d.items() if k != "write"}
+                if rest(changes["model"]) == rest(src0["model"]) and "eye_distance_mm" not in changes:
+                    for m in (obj.get("model"), src0["model"]):
+                        if isinstance(m, dict):
+                            if w is None:
+                                m.pop("write", None)
+                            else:
+                                m["write"] = w
+                    changes.pop("model")
         # "place": {"center_mm", "size_mm", "rotation"}: where the object sits. A convergence is written in mm of
         # the picture: when the picture changes size or crop, an automatic one is measured again, a given one is
         # scaled. The new measurement is made on the frames the object already has, with the new size and the
@@ -536,6 +806,17 @@ class Editor:
                     scale = b / a if a and b else None
                     if auto and again:
                         changes["converge"], measured = src["converge"], True       # the new import measures it
+            # a drawn 3D model's preview frames have their lines drawn for the picture's size and crop (the lines are
+            # millimetres on the disc): drawn again when the crop changes, or when the size has moved further than
+            # REDRAW_RATIO from the one they were drawn for (the image itself is always drawn for the real size)
+            md = obj.get("model") if isinstance(obj.get("model"), dict) else None
+            if md and md.get("drawing") and "model" not in changes and isinstance(src0.get("model"), dict):
+                from .model3d.views import frame_scale
+                crop = changes["crop"] if "crop" in changes else obj.get("crop")
+                now = frame_scale(md["framing"]["size_px"], after, crop or None)[0]
+                was = float(md.get("frames_mm_per_px") or 0.0)
+                if recropped or was <= 0 or not 1 / REDRAW_RATIO <= now / was <= REDRAW_RATIO:
+                    changes["model"] = dict(src0["model"])
         try:
             return self._update(index, obj, changes, wanted, target, None if measured or remeasured is not _KEEP else scale,
                                 remeasured)
@@ -582,13 +863,13 @@ class Editor:
         if again or auto:
             src = obj.get("source")
             if not isinstance(src, dict):
-                raise ApiError("这个对象不是在编辑器里导入的，不能在这里换预设或重新取帧；可以删掉后重新添加。")
+                raise ApiError("这个对象不是从素材放上来的，效果不能在这里换，也不能重新取帧；可以删掉后从素材重新放。")
             path = src["path"]
             source = [os.path.join(self.project.base, p) for p in path] if isinstance(path, list) else os.path.join(self.project.base, path)
             m = self._add_material(source)
             # the crop being set now, not the one from before (the convergence is measured on it)
             spec = {"preset": obj.get("preset"), "slot": obj.get("slot", 12),
-                    **{k: src.get(k) for k in ("count", "first", "last", "flip_vertical", "converge", "turn", "pick", "depth3d")},
+                    **{k: src.get(k) for k in ("count", "first", "last", "flip_vertical", "converge", "turn", "pick", "depth3d", "float", "model")},
                     "mask_edges": obj.get("mask_edges"), "crop": changes["crop"] if "crop" in changes else obj.get("crop"),
                     "brightness": obj.get("brightness")}
             spec.update(again)
@@ -609,10 +890,22 @@ class Editor:
                 spec["size_mm"] = list(Place(stays).as_drawn().size)
             except ProjectError as e:
                 raise ApiError(str(e)) from None
+            # a 3D model with another arc, frame or parts gets new views with a new framing: the old crop is not a
+            # crop of those (said before they are made: a drawing's lines are drawn for what the picture shows)
+            if isinstance(spec.get("model"), dict) and isinstance(src.get("model"), dict) and any(
+                    spec["model"].get(k) != src["model"].get(k) for k in ("arc", "frame", "hidden")):
+                spec["crop"] = None
             new = self._import(m, spec, obj.get("name") or self.project.names()[index])
             for k in PLACE_KEYS:
                 new.pop(k, None)
             new.update({k: stays[k] for k in PLACE_KEYS if k in stays})
+            if "model" in new:
+                was = obj.get("model") if isinstance(obj.get("model"), dict) else {}
+                if was.get("framing") != new["model"]["framing"]:   # new framing: its own shape, the height kept, no crop
+                    new.pop("crop", None)
+                    _model_aspect(new)
+                # (the same framing: only the drawing, the size the lines are drawn for or the viewing
+                # distance changed: the picture keeps its crop and its shape)
             # a tint with its own mask stays; one taken from the picture's own colour is found again by the import
             if (isinstance(obj.get("tint"), dict) and "mask" in obj["tint"] and "tint" not in new
                     and new["preset"] in ("flip", "stereo", "single")):
@@ -620,11 +913,24 @@ class Editor:
             if new["preset"] == obj.get("preset"):          # the carrier range stays with the object
                 new.update(carried)
                 if new["preset"] == "color" and new.get("periods") == WIDE["color"]["periods"]:
-                    new.setdefault("carriers", WIDE["color"]["carriers"])     # wide in an older project: 9 frames, 9 carriers
+                    new.setdefault("carriers", WIDE["color"]["carriers"])     # wide without carriers: 9 frames, 9 carriers
             if obj.get("adjust") and "adjust" not in new:  # so do its picture adjustments
                 new["adjust"] = obj["adjust"]
             if obj.get("eye_distance_mm") is not None and "eye_distance_mm" not in new:    # and its viewing distance
                 new["eye_distance_mm"] = obj["eye_distance_mm"]
+            # frames by position: kept by an animation that had it, given to one that was another effect before
+            if new.get("preset") == "animation" and (obj.get("frames_by_place") or obj.get("preset") != "animation"):
+                new["frames_by_place"] = True
+            # 沿轨道错开 stays switched on, unless the new effect cannot have it (a tint taken from the picture's colour)
+            if obj.get("track_stagger") and track_stagger_fits(new):
+                new["track_stagger"] = obj["track_stagger"]
+            # 无横纹写法 likewise: on or switched off by hand, it is the object's wish (presets.build_object writes it turn
+            # by turn where the new effect cannot have it, and it comes back when the effect can)
+            if "c_write" in obj and not new.get("tint"):
+                new["c_write"] = obj["c_write"]
+            # 大图's way of turning chosen by hand stays with an animation (the only effect that has it)
+            if obj.get("spin_ways") and new.get("preset") == "animation":
+                new["spin_ways"] = obj["spin_ways"]
             self.project.objects[index] = obj = new
         else:
             if target is not None:
@@ -670,13 +976,32 @@ class Editor:
                 elif key == "brightness":
                     obj[key] = float(value)
                 elif key == "eye_distance_mm":             # the viewing distance an animation / a stereo pair is designed for
-                    d = _eye_distance(value)
+                    d = _eye_distance(value, model=isinstance(obj.get("model"), dict))
                     if d is None:
                         obj.pop(key, None)                 # 50 cm is what every object is designed for anyway
                     else:
                         obj[key] = d
                 elif key == "mask_edges":
                     obj[key] = bool(value)
+                elif key == "track_stagger":               # 沿轨道错开 (experimental): true, or off (the key goes)
+                    if value is False:
+                        obj.pop(key, None)
+                    elif not track_stagger_fits(obj):
+                        raise ApiError("测试图和带素材自带颜色的图不能用沿轨道错开。")
+                    else:
+                        try:
+                            presets.track_stagger_of({key: value})
+                        except ProjectError as e:
+                            raise ApiError(str(e)) from None
+                        obj[key] = value
+                elif key == "c_write":                     # 无横纹写法: true, or false when switched off by hand
+                    if not isinstance(value, bool):        # (false stays: a new effect does not switch it on again)
+                        raise ApiError("无横纹写法只能打开或者关掉。")
+                    obj[key] = value                       # where it cannot be had, written turn by turn (build_object)
+                elif key == "spin_ways":                   # 大图: 对称 "both" or 顺时针 "clockwise" (none: recommended)
+                    if value not in presets.SPIN_WAYS:
+                        raise ApiError("大图的转法只有对称和顺时针两种。")
+                    obj[key] = value
                 else:
                     obj[key] = value
         if "adjust" in changes:                            # the object's own picture adjustments (adjust.py)
@@ -696,6 +1021,8 @@ class Editor:
                 tm = self.material(t["material"])
                 obj["tint"] = {"view": int(t.get("view", 2)), "mask": importer.relative(tm["source"], self.project.base),
                                "color": t.get("color", "from_image")}
+                obj.pop("track_stagger", None)             # a tinted picture cannot have 沿轨道错开
+                obj.pop("c_write", None)                   # nor 无横纹写法
         self.touch()
         return self.state(index)
 
@@ -810,6 +1137,8 @@ class Editor:
             if quiet:
                 return None
             raise ApiError(f"算不出自动拉亮：{e}") from None
+        # the numbers it gave go with the record, so that the window can tell when they were changed by hand
+        report = {**report, "values": {k: values[k] for k in ("exposure", "shadows") if k in values}}
         new = {**{k: v for k, v in own.items() if k not in ("exposure", "shadows", "auto")}, **values, "auto": report}
         return self.update_object(index, {"adjust": new})
 
@@ -869,6 +1198,48 @@ class Editor:
             self.project.data["adjust"] = a
         else:
             self.project.data.pop("adjust", None)
+        self.touch()
+        return self.state()
+
+    def set_project_viewing(self, value):
+        """The project's viewing settings: {"reverse_turn": bool, "lamp_mm": float} (presets.viewing_of). Keys at
+        their defaults (not reversed, 1000 mm) are left out, so that a project without them is written unchanged."""
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ApiError("观看设置要是一个字典。")
+        try:
+            v = presets.viewing_of({"viewing_all": value})
+        except ProjectError as e:
+            raise ApiError(str(e)) from None
+        out = {}
+        if v["reverse_turn"]:
+            out["reverse_turn"] = True
+        if v["lamp_mm"] != presets.LAMP_DISTANCE_MM:
+            out["lamp_mm"] = v["lamp_mm"]
+        if out:
+            self.project.data["viewing"] = out
+        else:
+            self.project.data.pop("viewing", None)
+        self.touch()
+        return self.state()
+
+    def set_project_writing(self, value):
+        """The project's writing settings: {"steer_po": bool, "dark_bg": bool} (presets.writing_of). Switched off, the
+        key is left out."""
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ApiError("写法设置要是一个字典。")
+        try:
+            w = presets.writing_of(value)
+        except ProjectError as e:
+            raise ApiError(str(e)) from None
+        out = {k: True for k, v in w.items() if v}
+        if out:
+            self.project.data["writing"] = out
+        else:
+            self.project.data.pop("writing", None)
         self.touch()
         return self.state()
 
@@ -973,9 +1344,9 @@ class Editor:
             cal, text, stale = pj.calibration(self.project)
         except ProjectError as e:
             return {"error": str(e)}
-        numbers = [cal.inner_mm, cal.outer_mm, cal.total_sectors, cal.pitch_linear, cal.pitch_quadratic, cal.pitch_cubic]
+        from .export import calibration_id
         return {"lines": pj.calibration_lines(cal, text, stale), "inner_mm": cal.inner_mm, "outer_mm": cal.outer_mm, "stale": bool(stale),
-                "id": pj.sha256_of(repr(numbers).encode())[:16], "setting": self.project.data.get("calibration", "auto")}
+                "id": calibration_id(cal), "setting": self.project.data.get("calibration", "auto")}
 
     def state(self, selected=None):
         issues = pj.validate(self.project)
@@ -1060,24 +1431,25 @@ class Editor:
     def start_export(self, out, calibration_id, overwrite=False, check="quick", dry_run=False, jobs=0):
         with self.lock:
             if self.export_state.get("state") == "running":
-                raise ApiError("正在导出，等它结束。")
+                raise ApiError("正在生成 ISO，等它结束。")
             cal = self.calibration()
             if cal.get("error"):
                 raise ApiError(cal["error"])
             if calibration_id != cal["id"]:
-                raise ApiError("标定在确认之后变了，请重新确认。", 409)
+                # the calibration changed since the window was opened: the window reads it again
+                raise ApiError("打开这个窗口以后标定变了：上面的标定已经换成现在的，看一眼再点一次。", 409)
             bad = pj.errors(pj.validate(self.project, hints=False))
             if bad:
-                raise ApiError("工程有错误，不能导出：" + "；".join(f"{i['object'] or '工程'}：{i['message']}" for i in bad))
+                raise ApiError("工程有错误，不能生成 ISO：" + "；".join(f"{i['object'] or '工程'}：{i['message']}" for i in bad))
             out = os.path.abspath(out or self.state()["default_iso"])
             if not out.lower().endswith(".iso"):
                 out += ".iso"
             there = [p for p in pj.output_files(out) if os.path.exists(p)]
             if there and not overwrite:
-                raise ApiError("这些文件已经存在：" + "、".join(os.path.basename(p) for p in there) + "。换一个文件名，或者勾选“覆盖”。", 409)
+                raise ApiError("这些文件已经存在：" + "、".join(os.path.basename(p) for p in there) + "。换一个文件名，或者勾选“覆盖已有的同名文件”。", 409)
             if self.project.path:                           # the file on disk is what was exported
                 self.save()
-            self.export_state = {"state": "running", "phase": "准备", "progress": 0.0, "out": out, "log": [], "started": time.time()}
+            self.export_state = {"state": "running", "phase": "开始", "progress": 0.0, "out": out, "log": [], "started": time.time()}
             snapshot = pj.Project(json.loads(json.dumps(self.project.data)), self.project.path)
         threading.Thread(target=self._export, args=(snapshot, out, overwrite, check, dry_run, jobs), daemon=True).start()
         return self.export_status()
@@ -1095,17 +1467,19 @@ class Editor:
 
     def _burn(self, what, *args):
         if self.export_state.get("state") == "running":
-            raise ApiError("正在导出，等它结束再刻。")
+            raise ApiError("正在生成 ISO，等它结束再刻。")
         try:
             getattr(self.burner, what)(*args)
         except ValueError as e:
             raise ApiError(str(e)) from None
         return self.burn_status()
 
-    def burn_check(self, iso):
+    def burn_check(self, iso, other_calibration=False):
+        """other_calibration: this disc is confirmed to go with the image's calibration, not with
+        DiscImageStudio's newest (burn.Burner.check)."""
         if not iso:
             raise ApiError("要刻哪个 ISO？")
-        return self._burn("check", iso)
+        return self._burn("check", iso, True) if other_calibration is True else self._burn("check", iso)
 
     def burn_start(self, iso, confirmed, who=None):
         return self._burn("start", iso or "", confirmed, who)
@@ -1116,18 +1490,25 @@ class Editor:
     def _export(self, project, out, overwrite, check, dry_run, jobs):
         st = self.export_state
 
-        def say(text):
+        def say(text):                                      # short plain lines: the window shows the last two
             st["log"] = (st["log"] + [str(text)])[-12:]
 
-        def progress(done, total):
-            st["phase"], st["progress"] = "写 ISO", done / max(total, 1)
+        def log(text):                                      # the developer's lines (sizes, cells, bytes, files): the log
+            print(f"export: {text}", file=sys.stderr, flush=True)
+
+        def progress(done, total):                          # (the window's bar comes from stage below)
+            pass
+
+        def stage(text, fraction):                          # the step at work and how far it is: all the window shows
+            st["phase"], st["progress"] = text, fraction
 
         try:
-            st["phase"] = "展开对象、写布局和预览图"
-            res = pj.export(project, out, pj.calibration(project), progress, jobs, dry_run, say, overwrite)
-            st.update(progress=1.0, sha256=res["sha256"], layout=res["layout"], iso=res["iso"])
+            st["phase"], st["progress"] = "开始", 0.0
+            res = pj.export(project, out, pj.calibration(project), progress, jobs, dry_run, say, overwrite, log=log, stage=stage)
+            st.update(progress=1.0, sha256=res["sha256"], layout=res["layout"], iso=res["iso"],
+                      c_write_skipped=res.get("c_write_skipped") or [])
             if not dry_run and check in ("quick", "full"):
-                st["phase"] = "验收（抽块）" if check == "quick" else "验收（含整盘回读）"
+                st["phase"] = "抽块核对" if check == "quick" else "整盘回读核对"
                 _, verdict = pj.check(res["layout"], check, jobs=jobs)
                 st["verdict"] = verdict
             st.update(state="done", phase="完成", seconds=time.time() - st["started"])

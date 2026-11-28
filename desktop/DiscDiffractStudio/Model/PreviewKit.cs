@@ -104,6 +104,20 @@ public sealed class PreviewKit
         k.lamp = Vec(pose["lamp"]);
         k.planeDeg = Js.Py(pose["plane_deg"]) is null ? null : D(pose["plane_deg"]);
         k.quarter = (int)Js.Int(pose["quarter"]!);
+        // the share of the picture written for the disc turned in its own plane, and how far either way (absent: none;
+        // a kit without the turns' range: 90 degrees clockwise)
+        k.Turn90Share = Js.Py(o["turn90"]) is null ? 0.0 : D(o["turn90"]);
+        k.SpinMax = k.Turn90Share > 0 ? (Js.Py(o["spin_max"]) is null ? 90.0 : D(o["spin_max"])) : 0.0;
+        k.SpinMin = k.Turn90Share > 0 && Js.Py(o["spin_min"]) is not null ? D(o["spin_min"]) : 0.0;
+        // the window's 大图 group: the way of turning used, the one recommended, the picture's span round the
+        // hub, how far from its clock line the turned part begins (presets.spin_info)
+        if (o["spin_group"] is JsonObject sg)
+        {
+            k.SpinWays = Js.Py(sg["ways"]) as string;
+            k.SpinRecommended = Js.Py(sg["recommended"]) as string;
+            k.SpinSpanDeg = Js.Py(sg["span_deg"]) is null ? 0.0 : D(sg["span_deg"]);
+            k.SpinFromDeg = Js.Py(sg["from_deg"]) is null ? null : D(sg["from_deg"]);
+        }
         var g = o["grid"] as JsonObject ?? throw new FormatException("预览底稿里没有取样的网格。");
         double step = D(g["step"]);
         k.gx = new float[count];
@@ -246,12 +260,39 @@ public sealed class PreviewKit
         return [x, y, v[2]];
     }
 
-    /// <summary>viewing.Pose.turned, then plane_turned / quarter_turned as project.preview applies them.</summary>
-    double[] Posed(double[] v, double turnDeg, double tiltDeg)
+    /// <summary>The share of the picture written for the disc turned in its own plane (0: none).</summary>
+    public double Turn90Share { get; private set; }
+
+    /// <summary>How far that part asks the disc to be turned at most: clockwise (positive) and counter-clockwise
+    /// (negative or 0), degrees (the preview's 转盘 slider runs over them).</summary>
+    public double SpinMax { get; private set; }
+    public double SpinMin { get; private set; }
+
+    /// <summary>大图: "both" (对称) or "clockwise" (顺时针), the way used; null: no turned part.</summary>
+    public string? SpinWays { get; private set; }
+    public string? SpinRecommended { get; private set; }
+    public double SpinSpanDeg { get; private set; }
+    public double? SpinFromDeg { get; private set; }
+
+    /// <summary>The eyes and the lamp with the disc turned spinDeg clockwise in its own plane: seen from the disc they go
+    /// that far counter-clockwise about the hub (viewing.plane_turned; quarter turns exactly).</summary>
+    static double[] Spun(double[] p, double spinDeg)
+    {
+        if (spinDeg == 0) return p;
+        double q = spinDeg / 90.0;
+        if (Math.Abs(q - Math.Round(q)) < 1e-9) return Quarters(p, (int)Math.Round(q));
+        double b = spinDeg * Math.PI / 180.0;
+        return [Math.Cos(b) * p[0] - Math.Sin(b) * p[1], Math.Sin(b) * p[0] + Math.Cos(b) * p[1], p[2]];
+    }
+
+    /// <summary>viewing.Pose.turned, then plane_turned / quarter_turned as project.preview applies them (spinDeg: the
+    /// disc first turned that many degrees clockwise in its own plane, any angle; negative: counter-clockwise).</summary>
+    double[] Posed(double[] v, double turnDeg, double tiltDeg, double spinDeg = 0)
     {
         double a = turnDeg * Math.PI / 180.0, t = tiltDeg * Math.PI / 180.0;
         double x = Math.Cos(a) * v[0] + Math.Sin(a) * v[2], y = v[1], z = -Math.Sin(a) * v[0] + Math.Cos(a) * v[2];
         double[] p = [x, Math.Cos(t) * y - Math.Sin(t) * z, Math.Sin(t) * y + Math.Cos(t) * z];
+        p = Spun(p, spinDeg);
         if (planeDeg is double deg)
         {
             double q = deg / 90.0;
@@ -411,8 +452,9 @@ public sealed class PreviewKit
         return (byte)(Gamma[i] + (Gamma[i + 1] - Gamma[i]) * (a - i) + 0.5);
     }
 
-    /// <summary>viewing.xyz_to_srgb8 into a bitmap (turned upright for an object laid on its side).</summary>
-    Bitmap Shown(float[] xyz, double whiteY)
+    /// <summary>viewing.xyz_to_srgb8 into a bitmap (turned upright for an object laid on its side; upright also when the
+    /// disc is turned in its own plane, as project.preview shows it).</summary>
+    Bitmap Shown(float[] xyz, double whiteY, double spinDeg = 0)
     {
         int w = Width, h = Height;
         var bgra = new byte[4 * w * h];
@@ -455,7 +497,8 @@ public sealed class PreviewKit
             for (int y = 0; y < h; y++) Marshal.Copy(bgra, y * 4 * w, data.Scan0 + y * data.Stride, 4 * w);
         }
         finally { bmp.UnlockBits(data); }
-        int k = planeDeg is null ? ((quarter % 4) + 4) % 4 : 0;               // np.rot90(image, -k): k quarter turns clockwise
+        int k = (planeDeg is null ? quarter : 0) % 4;                              // np.rot90(image, -k): k quarter turns clockwise
+        k = (k + 4) % 4;
         if (k == 1) bmp.RotateFlip(RotateFlipType.Rotate90FlipNone);
         else if (k == 2) bmp.RotateFlip(RotateFlipType.Rotate180FlipNone);
         else if (k == 3) bmp.RotateFlip(RotateFlipType.Rotate270FlipNone);
@@ -463,27 +506,27 @@ public sealed class PreviewKit
     }
 
     /// <summary>What the left and the right eye see with these adjustments, the disc turned and tilted by some degrees
-    /// (project.preview): two bitmaps the caller owns.</summary>
-    public (Bitmap Left, Bitmap Right) Picture(Tone tone, double turnDeg, double tiltDeg)
+    /// (project.preview; spinDeg: first turned that much clockwise in its own plane): two bitmaps the caller owns.</summary>
+    public (Bitmap Left, Bitmap Right) Picture(Tone tone, double turnDeg, double tiltDeg, double spinDeg = 0)
     {
         double whiteY = White();
         var shares = Shares(tone);
-        var light = Posed(lamp, turnDeg, tiltDeg);
-        var left = Render(Posed(eyeLeft, turnDeg, tiltDeg), light, shares);
-        var right = Render(Posed(eyeRight, turnDeg, tiltDeg), light, shares);
-        return (Shown(left, whiteY), Shown(right, whiteY));
+        var light = Posed(lamp, turnDeg, tiltDeg, spinDeg);
+        var left = Render(Posed(eyeLeft, turnDeg, tiltDeg, spinDeg), light, shares);
+        var right = Render(Posed(eyeRight, turnDeg, tiltDeg, spinDeg), light, shares);
+        return (Shown(left, whiteY, spinDeg), Shown(right, whiteY, spinDeg));
     }
 
     /// <summary>The same as raw sRGB bytes (r, g, b a point, turned upright as the bitmaps are) with a given exposure:
     /// to compare with the engine's preview. white null: this kit's own exposure.</summary>
-    internal (byte[] Left, byte[] Right, double White) Raw(Tone tone, double turnDeg, double tiltDeg, double? whiteY = null)
+    internal (byte[] Left, byte[] Right, double White) Raw(Tone tone, double turnDeg, double tiltDeg, double? whiteY = null, double spinDeg = 0)
     {
         double wv = whiteY ?? White();
         var shares = Shares(tone);
-        var light = Posed(lamp, turnDeg, tiltDeg);
+        var light = Posed(lamp, turnDeg, tiltDeg, spinDeg);
         byte[] Rgb(float[] xyz)
         {
-            using var bmp = Shown(xyz, wv);
+            using var bmp = Shown(xyz, wv, spinDeg);
             var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
             try
             {
@@ -500,6 +543,7 @@ public sealed class PreviewKit
             }
             finally { bmp.UnlockBits(data); }
         }
-        return (Rgb(Render(Posed(eyeLeft, turnDeg, tiltDeg), light, shares)), Rgb(Render(Posed(eyeRight, turnDeg, tiltDeg), light, shares)), wv);
+        return (Rgb(Render(Posed(eyeLeft, turnDeg, tiltDeg, spinDeg), light, shares)),
+                Rgb(Render(Posed(eyeRight, turnDeg, tiltDeg, spinDeg), light, shares)), wv);
     }
 }

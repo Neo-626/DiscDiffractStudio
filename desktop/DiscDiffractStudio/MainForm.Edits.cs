@@ -10,7 +10,7 @@ namespace DiscDiffractStudio;
 /// "object k" that waited while the objects changed places (delete, undo, ...) is dropped, never applied to another.</summary>
 public sealed partial class MainForm
 {
-    static readonly string[] SlowKeys = ["preset", "count", "first", "last", "turn", "period_range", "flip_vertical", "pick", "depth3d"];
+    static readonly string[] SlowKeys = ["preset", "count", "first", "last", "turn", "period_range", "flip_vertical", "pick", "depth3d", "float"];
 
     /// <summary>Change object `index` the way server.Editor.update_object does (the engine works it out); one undo step.
     /// `pendingFor`: the canvas shows a place for it until the answer; `note`: said in the status bar when it worked.</summary>
@@ -35,7 +35,7 @@ public sealed partial class MainForm
             if (d != doc || index >= d.Count) return false;
             if (d.Structure != structure)
             {
-                failed = Status("这一步没做：对象刚换了位置（删除、撤销……），请再做一次。");
+                failed = Status("这一步没做：对象刚换了位置，请再做一次。");
                 return false;
             }
             if (busy is not null || slow) Status(busy ?? "正在重新取帧、生成对象……");
@@ -95,7 +95,7 @@ public sealed partial class MainForm
             if (d != doc) return false;
             if (structure is int s && d.Structure != s)
             {
-                Status("这一步没做：对象刚换了位置（删除、撤销……），请再做一次。");
+                Status("这一步没做：对象刚换了位置，请再做一次。");
                 return false;
             }
             int before = d.Structure;
@@ -139,7 +139,7 @@ public sealed partial class MainForm
             if (k >= doc.Count) return false;
             string name = doc.Name(k);
             doc.Delete(k);
-            return Status($"删掉了 {name}（Ctrl+Z 可以撤销）。");
+            return Status($"删掉了 {name}。Ctrl+Z 撤销。");
         }, structure);
     }
 
@@ -152,7 +152,7 @@ public sealed partial class MainForm
             int j = doc.MoveOrder(k, delta);
             if (j == k) return Status(delta < 0 ? "已经在最前面了。" : "已经在最后面了。") && false;
             canvas.Select(j);
-            return Status($"{doc.Name(j)} 挪到了第 {j + 1} 位（列表里靠后的画在上面）。");
+            return Status($"{doc.Name(j)} 挪到了第 {j + 1} 位，列表里靠后的画在上面。");
         }, structure);
     }
 
@@ -193,7 +193,7 @@ public sealed partial class MainForm
             }
             d.Apply(data, before);
             canvas.Select(at);
-            ok = Status($"复制了一份：{d.Name(at)}（放在 {d.Name(k)} 右下 4 mm，和它重叠时标红，挪开就好）。");
+            ok = Status($"复制了一份：{d.Name(at)}，放在 {d.Name(k)} 右下 4 mm，盖在它上面。");
         }
         catch (EngineError e) { Status("没复制成：" + e.Message); }
         catch (Exception e) { Fault(e); }
@@ -220,10 +220,31 @@ public sealed partial class MainForm
         {
             note = Geo.MoveNote(info.Preset, info.Name, before, f);
             if (mode == "arrow" && Geo.Needs(info.Preset) is { } need && Geo.KindOf(f.CX, f.CY, f.Arrow) != need)
-                note = $"{Geo.NeedWords(info.Preset)}：现在这个观看方向不行（箭头标红了）。把箭头转到“指向盘心”或“背向盘心”附近" +
-                       (need == Geo.View.Tilt ? "；黑白两帧切换要“沿圆周”" : "") + "。";
+                note = $"{Geo.NeedWords(info.Preset)}：现在这个观看方向不行，箭头标红了。";
         }
-        await Edit(k, new JsonObject { ["place"] = f.Place() }, pendingFor: k, note: note);
+        await Edit(k, new JsonObject { ["place"] = f.Place() }, pendingFor: k, note: note, busy: RedrawBusy(k, f, info.Crop, recropped: false));
+    }
+
+    const double RedrawRatio = 1.15;                                 // server.REDRAW_RATIO
+
+    /// <summary>A 3D model drawn as outlines and flat tones has the lines of its preview frames drawn for the picture's
+    /// size and crop (millimetres on the disc): the engine draws the 32 frames again (one to four seconds) when the
+    /// crop changes, or when the size has moved more than 15 % from the one they were drawn for (server.update_object).
+    /// What the status bar says while it does, or null when this change draws nothing again. `f`, `crop`: the object's
+    /// frame and crop after the change.</summary>
+    string? RedrawBusy(int k, Frame f, double[]? crop, bool recropped)
+    {
+        if (k < 0 || k >= doc.Count || doc.Objects[k] is not JsonObject o || !IsModel(k)) return null;
+        if (o["model"] is not JsonObject md || md["drawing"] is not JsonObject) return null;
+        const string busy = "正在按新的大小重画预览图……";
+        if (recropped) return busy;
+        double was = Ui.Reply.D(md["frames_mm_per_px"]) ?? 0.0;
+        if (was <= 0) return busy;
+        if ((md["framing"] as JsonObject)?["size_px"] is not JsonArray px || px.Count != 2
+            || Ui.Reply.L(px[0]) is not long w || Ui.Reply.L(px[1]) is not long h || w < 1 || h < 1 || f.W <= 0 || f.H <= 0) return null;
+        var (_, y0, _, y1) = Pictures.CropBox((int)w, (int)h, crop, f.W / f.H);      // views.frame_scale
+        double now = f.H / Math.Max(y1 - y0, 1);
+        return now / was > RedrawRatio || now / was < 1 / RedrawRatio ? busy : null;
     }
 
     /// <summary>A place set from the property panel or the keys: kept as an effect needs it, shown at once, then
@@ -251,7 +272,15 @@ public sealed partial class MainForm
         PutFrame(k, f.With(cx: x, cy: y));
     }
 
-    bool CanTurnPicture(int k) => k >= 0 && k < doc.Count && doc.Info(k).HasSource;
+    bool CanTurnPicture(int k) => k >= 0 && k < doc.Count && doc.Info(k).HasSource && !IsModel(k);
+
+    /// <summary>Why 画面转 90° is greyed for object k (a 3D model has its own reason).</summary>
+    string TurnWhyNot(int k) => k >= 0 && k < doc.Count && IsModel(k) ? ModelTurnWhy : "这个对象不是从素材放上来的，画面不能在这里转。";
+
+    const string ModelTurnWhy = "3D 模型的朝向由弧线定：要换方向就改观看方向，或在“选弧线…”里改轴。";
+
+    /// <summary>A 3D model object (its source has "model"): turned by its arc, not as a picture.</summary>
+    bool IsModel(int k) => k >= 0 && k < doc.Count && doc.Objects[k] is JsonObject o && (o["source"] as JsonObject)?["model"] is JsonObject;
 
     /// <summary>画面转 90°: the content turns clockwise under the arrow, which stays; the frame's
     /// width and height swap so that the whole picture still shows; the crop turns with it; the frames are taken again
@@ -261,7 +290,8 @@ public sealed partial class MainForm
         if (k < 0 || k >= doc.Count || doc.Objects[k] is not JsonObject) return false;
         if (!CanTurnPicture(k))
         {
-            Status("这个对象不是从素材放上来的（工程文件里写的），画面不能在这里转。");
+            Status(IsModel(k) ? "3D 模型不按画面转：要换方向就改观看方向，或在“选弧线…”里改轴。"
+                              : "这个对象不是从素材放上来的，画面不能在这里转。");
             return false;
         }
         int quarters = (int)Py.FloorMod(by / 90, 4);
@@ -368,7 +398,7 @@ public sealed partial class MainForm
         }
         if (canvas.Selected != k) Select(k);
         canvas.StartCrop(k, canvas.FrameOf(k) ?? info.Frame, full, info.Crop);
-        Status("裁剪：拖黄色的边和角改范围，拖中间移动（按住 Shift 拖角保持形状）。Enter 或双击完成，Esc 取消。");
+        Status("裁剪：拖黄色的边和角改范围，拖中间移动，按住 Shift 拖角保持形状。");
     }
 
     (HoloDocument Doc, int Index, string Path, int? Frame)? pendingCrop;
@@ -405,7 +435,7 @@ public sealed partial class MainForm
         }
         var changes = new JsonObject { ["crop"] = full ? null : new JsonArray(box.Select(v => (JsonNode?)v).ToArray()), ["place"] = f.Place() };
         canvas.Hold(k, f);                                            // shown in its new frame until the engine answers
-        await Edit(k, changes, pendingFor: k, note: "裁剪好了。Ctrl+Z 撤销。");
+        await Edit(k, changes, pendingFor: k, note: "裁剪好了。Ctrl+Z 撤销。", busy: RedrawBusy(k, f, full ? null : box, recropped: !same));
     }
 
     /// <summary>恢复整张图: the whole first picture again, at the same scale, centred where the whole picture's middle is.</summary>
@@ -422,7 +452,7 @@ public sealed partial class MainForm
         double w = full.W * s, h = full.H * s, lim = Math.Min(1.0, Geo.SizeLimits.Max / Math.Max(w, h));
         var at = f.ToDisc(du, dv);
         var g = f.With(cx: at.X, cy: at.Y, w: Py.Round(w * lim, 1), h: Py.Round(h * lim, 1));
-        await Edit(k, new JsonObject { ["crop"] = null, ["place"] = g.Place() }, note: "恢复了整张图。");
+        await Edit(k, new JsonObject { ["crop"] = null, ["place"] = g.Place() }, note: "恢复了整张图。", busy: RedrawBusy(k, g, null, recropped: true));
     }
 
     /// <summary>原图比例: the object in the shape of the part of its picture it shows, its area kept.</summary>
@@ -469,8 +499,8 @@ public sealed partial class MainForm
         if (k is int i && i < doc.Count)
         {
             var info = doc.Info(i);
-            var turn = new ToolStripMenuItem("画面转 90°（箭头不动）", null, (_, _) => _ = TurnPicture(i, 90)) { Enabled = info.HasSource };
-            if (!info.HasSource) turn.ToolTipText = "这个对象不是从素材放上来的，画面不能在这里转。";
+            var turn = new ToolStripMenuItem("画面转 90°", null, (_, _) => _ = TurnPicture(i, 90)) { Enabled = CanTurnPicture(i) };
+            if (!CanTurnPicture(i)) turn.ToolTipText = TurnWhyNot(i);
             context.Items.Add(turn);
             context.Items.Add(new ToolStripMenuItem("裁剪…", null, (_, _) => StartCrop(i)) { Enabled = !info.Chart && info.FirstPath is not null });
             context.Items.Add(new ToolStripMenuItem("恢复整张图", null, (_, _) => _ = ClearCrop()) { Enabled = info.Crop is not null });
@@ -484,8 +514,8 @@ public sealed partial class MainForm
             context.Items.Add(new ToolStripSeparator());
             context.Items.Add(new ToolStripMenuItem("复制一份", null, (_, _) => _ = Duplicate()) { ShortcutKeyDisplayString = "Ctrl+D" });
             // the same words, the same way round, as the list's buttons (上移 = earlier in the list, drawn below)
-            context.Items.Add(new ToolStripMenuItem("上移（列表里往前，画在下面）", null, (_, _) => _ = MoveOrder(-1)));
-            context.Items.Add(new ToolStripMenuItem("下移（列表里往后，画在上面）", null, (_, _) => _ = MoveOrder(1)));
+            context.Items.Add(new ToolStripMenuItem("上移", null, (_, _) => _ = MoveOrder(-1)));
+            context.Items.Add(new ToolStripMenuItem("下移", null, (_, _) => _ = MoveOrder(1)));
             context.Items.Add(new ToolStripMenuItem("删除", null, (_, _) => _ = DeleteSelected()) { ShortcutKeyDisplayString = "Delete" });
         }
         else
@@ -512,7 +542,7 @@ public sealed partial class MainForm
     /// <summary>自动拉亮 (server.Editor.auto_adjust): the engine works the numbers out; one undo step.</summary>
     internal Task<bool> AutoAdjust(int k) =>
         Run("auto_adjust", k, new JsonObject { ["index"] = k }, slow: false, busy: "正在算自动拉亮……",
-            note: "自动拉亮了这幅图（调色里的曝光和阴影）。Ctrl+Z 撤销。", unchanged: "自动拉亮：这幅图不需要。");
+            note: "自动拉亮了这幅图，改的是调色里的曝光和阴影。Ctrl+Z 撤销。", unchanged: "自动拉亮：这幅图不需要。");
 
     /// <summary>缩小 / 放宽取帧范围 (server.Editor.auto_span): the frames taken again from a stretch of the material
     /// that suits the effect; one undo step.</summary>
@@ -550,7 +580,7 @@ public sealed partial class MainForm
         bool sel = canvas.Selected is int k && k < doc.Count;
         deleteItem.Enabled = duplicateItem.Enabled = upItem.Enabled = downItem.Enabled = sel;
         var info = sel ? doc.Info(canvas.Selected!.Value) : null;
-        turnItem.Enabled = info?.HasSource == true;
+        turnItem.Enabled = Selected is int ts && CanTurnPicture(ts);
         cropItem.Enabled = info is { Chart: false, FirstPath: not null };
         uncropItem.Enabled = info?.Crop is not null;
         aspectItem.Enabled = info?.FirstPath is not null;
@@ -621,12 +651,13 @@ public sealed partial class MainForm
     }
 
     string FrameText(int k, Frame f) =>
-        k < doc.Count ? $"{doc.Name(k)}：中心 ({Py.Fixed(f.CX, 1)}, {Py.Fixed(f.CY, 1)}) mm，{Py.Fixed(f.W, 1)} × {Py.Fixed(f.H, 1)} mm，箭头 {Py.Fixed(f.Arrow, 1)}°。" : "";
+        k < doc.Count ? $"{doc.Name(k)}：中心 X {Py.Fixed(f.CX, 1)}、Y {Py.Fixed(f.CY, 1)} mm，{Py.Fixed(f.W, 1)} × {Py.Fixed(f.H, 1)} mm，箭头 {Py.Fixed(f.Arrow, 1)}°。" : "";
 
     void ObjectNote()
     {
-        if (canvas.Selected is int k && k < doc.Count && canvas.FrameOf(k) is { } f) Status(FrameText(k, f));
-        else if (doc.Count == 0) Status("空工程。点“导入素材…”把图片、视频放进左边的素材架，再拖到盘上；也可以打开已有的工程（Ctrl+O）。");
-        else Status("点盘面上的图选中它：拖动移位，拖四角缩放，拖箭头定观看方向，双击裁剪。滚轮缩放，中键平移。");
+        // a selected object: its numbers are in the panel's 位置、大小、观看方向 boxes (FrameText only while dragging)
+        if (canvas.Selected is int k && k < doc.Count && canvas.FrameOf(k) is not null) Status("");
+        else if (doc.Count == 0) Status("空工程。先导入素材，或按 Ctrl+O 打开已有的工程。");
+        else Status("点盘面上的图选中它。");
     }
 }

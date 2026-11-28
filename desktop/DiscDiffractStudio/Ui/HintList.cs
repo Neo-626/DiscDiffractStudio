@@ -15,8 +15,8 @@ public sealed record HintRow(string Level, string Text, string Detail, JsonNode?
     /// <summary>The dot's colour as the engine gives it ("#d93025"), when it does.</summary>
     public string? Colour { get; init; }
 
-    /// <summary>The colour of the dot: red must be changed before export, orange spoils the picture, grey minor or
-    /// never burned, green everything passed.</summary>
+    /// <summary>The colour of the dot: red must be changed before export, orange spoils the picture, grey minor,
+    /// green everything passed.</summary>
     public Color Dot
     {
         get
@@ -124,7 +124,7 @@ public sealed class HintList : UserControl
         {
             var kept = list.Take(MaxRows - 1).ToList();
             int more = list.Count - kept.Count;
-            kept.Add(new HintRow("info", $"还有 {more} 条（点开）", string.Join("\n", list.Skip(MaxRows - 1).Select(r => r.Text + (r.Detail.Length > 0 ? "：" + r.Detail : ""))), null));
+            kept.Add(new HintRow("info", $"还有 {more} 条", string.Join("\n", list.Skip(MaxRows - 1).Select(r => r.Text + (r.Detail.Length > 0 ? "：" + r.Detail : ""))), null));
             list = kept;
         }
         rows = list;
