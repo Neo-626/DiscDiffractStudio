@@ -542,7 +542,7 @@ def cmd_arrow_for(req):
             fit = presets.fit_report({"center_mm": list(c), "size_mm": [w, h], "arrow_deg": arrow}, float(ring[0]), float(ring[1]))
             outside = 1.0 - fit["inside_share"]
             if outside >= 0.01:
-                note += (f" Placed like this, about {100 * outside:.0f}% falls outside the recordable area." if lang.english()
+                note += (f" Placed like this, about {100 * outside:.0f}% of it falls outside the recordable area." if lang.english()
                          else f"这样放约 {100 * outside:.0f}% 落在可刻录范围外。")
         except (TypeError, ValueError, IndexError, ProjectError):
             pass
@@ -556,10 +556,11 @@ def cmd_arrow_for(req):
         status = f"{why}：观看方向改成了{how}。"
         if lang.english():                                  # written whole in English (Geometry.ArrowStatus says the same)
             view_en = "turning the disc left and right" if need == "turn" else "tilting the disc up and down"
-            how_en = ("upright" if _off(turn, 0.0) < 0.05 else
-                      presets.ARROW_NAMES_EN.get(name, name) if name else f"arrow {arrow:.1f}°")
-            why = f"{lang.t(presets.EFFECT_WORDS[preset])} is viewed by {view_en}"
-            status = f"{why}: the viewing direction is now {how_en}."
+            how_en = ("the picture is now upright" if _off(turn, 0.0) < 0.05 else
+                      f"the arrow now points {presets.ARROW_NAMES_EN.get(name, name)}" if name else
+                      f"the arrow is now at {arrow:.1f}°")
+            why = f"{lang.t(presets.EFFECT_WORDS[preset])} needs to be viewed by {view_en}"
+            status = f"{why}, so {how_en}."
     return {"arrow": arrow, "kind": kind, "name": name, "changed": changed, "note": note, "why": why, "status": status}
 
 

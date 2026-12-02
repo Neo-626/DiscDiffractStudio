@@ -615,10 +615,10 @@ public static class Geo
         string text;
         if (Ui.Lang.English)
         {
-            string lampEn = side > 0 ? "above, over the figure's head" : "below, under the figure's feet";
+            string lampEn = side > 0 ? "above the figure's head" : "below the figure's feet";
             text = stands
-                ? $"The figure stands upright on the disc: hold the flashlight {lampEn}, and slowly tilt the disc up and down."
-                : $"The figure lies on its side on the disc: when viewing, first turn the disc {DiscTurnWords(net)} so that the figure stands upright, hold the flashlight {lampEn}, then slowly tilt the disc up and down.";
+                ? $"The figure stands upright on the disc. Hold the flashlight {lampEn} and slowly tilt the disc up and down."
+                : $"The figure lies on its side on the disc. To view it, first rotate the disc {DiscTurnWords(net)} so the figure stands upright, hold the flashlight {lampEn}, then slowly tilt the disc up and down.";
             return side > 0 ? text : text + LaidFlipHintEn;
         }
         string lamp = side > 0 ? "手电放在人物头顶上方" : "手电放在人物脚下方";
@@ -629,12 +629,12 @@ public static class Geo
 
     /// <summary>presets.LAID_FLIP_HINT.</summary>
     public const string LaidFlipHint = "要手电在头顶，就在“选弧线…”里点“横躺”。";
-    const string LaidFlipHintEn = " For the flashlight above the head, choose \"Lay down\" in \"Adjust arc...\".";
+    const string LaidFlipHintEn = " To have the flashlight above the head, click \"Lay down\" in \"Choose arc…\".";
 
     /// <summary>The names of the best directions in English (ArrowName gives them in Chinese, the rules compare those).</summary>
     public static string ArrowNameEn(string? name) => name switch
     {
-        "指向盘心" => "toward center", "背向盘心" => "away from center", "沿圆周" => "along the circle", "正放" => "upright", _ => name ?? "",
+        "指向盘心" => "toward the center", "背向盘心" => "away from the center", "沿圆周" => "along the circle", "正放" => "upright", _ => name ?? "",
     };
 
     static string LayEn(double turn) =>
@@ -649,16 +649,16 @@ public static class Geo
         double turn = Py.Mod(arrow - Upright, 360.0);
         string effect = Ui.Lang.T(EffectName(preset));
         string text;
-        if (Off(turn, 0.0) < ArrowTol) text = $"Upright. When viewing, {move}.";
+        if (Off(turn, 0.0) < ArrowTol) text = $"Upright. To view it, {move}.";
         else
         {
             string? name = ArrowName(cx, cy, arrow, 3.0);
-            text = $"This picture will sit {LayEn(turn)}" + (name is not null && name != "正放" ? $", arrow {ArrowNameEn(name)}" : "")
-                   + $": when viewing, first turn the disc {DiscTurnWords(turn)} so that the arrow points at you, then {move}.";
+            text = $"This picture sits {LayEn(turn)}" + (name is not null && name != "正放" ? $" with the arrow {ArrowNameEn(name)}" : "")
+                   + $". To view it, first rotate the disc {DiscTurnWords(turn)} so the arrow points at you, then {move}.";
         }
         var need = Needs(preset);
         if (need is not null && need == kind && Hypot(cx, cy) >= 0.5 && KindOf(cx, cy, Upright) != need)
-            text += (need == View.Turn ? " Upright here, it could only be viewed by tilting the disc up and down," : " Upright here, it would be viewed by turning the disc left and right,") + $" so it cannot show {effect}.";
+            text += (need == View.Turn ? " Placed upright here, it could only be viewed by tilting the disc up and down," : " Placed upright here, it would be viewed by turning the disc left and right,") + $" so {effect} would not work.";
         return text;
     }
 
@@ -669,8 +669,9 @@ public static class Geo
         double turn = Py.Mod(arrow - Upright, 360.0);
         if (Ui.Lang.English)
         {
-            string howEn = Off(turn, 0.0) < 0.05 ? "upright" : ArrowName(cx, cy, arrow) is { } n ? ArrowNameEn(n) : $"arrow {Py.Fixed(arrow, 1)}°";
-            return $"{NeedWords(preset)}: the viewing direction is now {howEn}.";
+            string howEn = Off(turn, 0.0) < 0.05 ? "the picture is now upright"
+                         : ArrowName(cx, cy, arrow) is { } n ? $"the arrow now points {ArrowNameEn(n)}" : $"the arrow is now at {Py.Fixed(arrow, 1)}°";
+            return $"{NeedWords(preset)}, so {howEn}.";
         }
         string how = Off(turn, 0.0) < 0.05 ? "正放" : ArrowName(cx, cy, arrow) ?? $"箭头 {Py.Fixed(arrow, 1)}°";
         return $"{NeedWords(preset)}：观看方向改成了{how}。";                  // how to turn the disc: in the view note
@@ -679,8 +680,8 @@ public static class Geo
     /// <summary>What an effect needs, said plainly ("彩色动画要左右转着看").</summary>
     public static string NeedWords(string? preset) => Ui.Lang.English ? Needs(preset) switch
     {
-        View.Turn => $"{Ui.Lang.T(EffectName(preset))} is viewed by turning the disc left and right",
-        View.Tilt => $"{Ui.Lang.T(EffectName(preset))} is viewed by tilting the disc up and down",
+        View.Turn => $"{Ui.Lang.T(EffectName(preset))} needs to be viewed by turning the disc left and right",
+        View.Tilt => $"{Ui.Lang.T(EffectName(preset))} needs to be viewed by tilting the disc up and down",
         _ => "",
     } : Needs(preset) switch
     {
@@ -703,7 +704,7 @@ public static class Geo
         if (need is null)
         {
             if (preset is "animation" or "single" && now != was)
-                return (after, Ui.Lang.English ? $"{name} was dragged here; it is now viewed by {(now == View.Turn ? "turning the disc left and right" : "tilting the disc up and down")}."
+                return (after, Ui.Lang.English ? $"{name} was moved here and is now viewed by {(now == View.Turn ? "turning the disc left and right" : "tilting the disc up and down")}."
                                                : $"{name} 拖到这里后改成{(now == View.Turn ? "左右转着看" : "上下俯仰着看")}。");
             return (after, null);
         }
@@ -711,7 +712,7 @@ public static class Geo
         if (turned) return (after, null);                    // the arrow was set on purpose: shown red, not fought
         double a = ArrowFor(preset, after.CX, after.CY, after.Arrow, before.CX, before.CY);
         var f = after.With(turn: Wrap360(Py.Round(a, 1) - Upright));
-        return (f, Ui.Lang.English ? $"{NeedWords(preset)}: {name} was dragged here and {ArrowChangeWords(f)}. Ctrl+Z to undo."
+        return (f, Ui.Lang.English ? $"{NeedWords(preset)}, so {name} was adjusted after the move: it {ArrowChangeWords(f)}. Ctrl+Z to undo."
                                     : $"{NeedWords(preset)}：{name} 拖到这里后{ArrowChangeWords(f)}。Ctrl+Z 撤销。");
     }
 
@@ -728,12 +729,12 @@ public static class Geo
         if (need is not null)
         {
             if (turned && now == need && KindOf(after.CX, after.CY, before.Arrow) != need)
-                return Ui.Lang.English ? $"{NeedWords(preset)}: {name} was dragged here and {ArrowChangeWords(after)}. Ctrl+Z to undo."
+                return Ui.Lang.English ? $"{NeedWords(preset)}, so {name} was adjusted after the move: it {ArrowChangeWords(after)}. Ctrl+Z to undo."
                                        : $"{NeedWords(preset)}：{name} 拖到这里后{ArrowChangeWords(after)}。Ctrl+Z 撤销。";
             return null;
         }
         if (preset is "animation" or "single" && now != KindOf(before.CX, before.CY, before.Arrow))
-            return Ui.Lang.English ? $"{name} was dragged here; it is now viewed by {(now == View.Turn ? "turning the disc left and right" : "tilting the disc up and down")}."
+            return Ui.Lang.English ? $"{name} was moved here and is now viewed by {(now == View.Turn ? "turning the disc left and right" : "tilting the disc up and down")}."
                                    : $"{name} 拖到这里后改成{(now == View.Turn ? "左右转着看" : "上下俯仰着看")}。";
         return null;
     }
@@ -744,9 +745,9 @@ public static class Geo
         double t = Py.Mod(Py.Round(f.Arrow, 1) - Upright, 360.0);
         if (Ui.Lang.English)
         {
-            if (Off(t, 0.0) < ArrowTol) return "now sits upright";
+            if (Off(t, 0.0) < ArrowTol) return "is now upright";
             string? relEn = Relation(f.CX, f.CY, f.Arrow);
-            return $"now sits {LayEn(t)}" + (relEn is null ? "" : $", arrow {ArrowNameEn(relEn)}") + $"; when viewing, first turn the disc {DiscTurnWords(t)}";
+            return $"now sits {LayEn(t)}" + (relEn is null ? "" : $" with the arrow {ArrowNameEn(relEn)}") + $"; to view it, first rotate the disc {DiscTurnWords(t)}";
         }
         if (Off(t, 0.0) < ArrowTol) return "改成正着放";
         string lay = Off(t, 180.0) < ArrowTol ? "倒着放" : Math.Min(Off(t, 90.0), Off(t, 270.0)) < ArrowTol ? "横着放" : "斜着放";

@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 724 472" width="724" height="472" font-family="Segoe UI, 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', Arial, sans-serif" font-size="14" fill="#253244">
 <rect x="0" y="0" width="724" height="472" rx="12" fill="#ffffff" stroke="#dde4ed"/>
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#253244"/></marker><marker id="arrowg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#2e9e5b"/></marker><marker id="arrowb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#256ed2"/></marker></defs>
-<text x="24" y="26" font-size="13" fill="#6b7685" text-anchor="start" font-weight="normal" font-style="normal">Each byte becomes a 16-bit code word; every 1 flips between mark (blue) and space.</text>
-<text x="150" y="50" font-size="12" fill="#6b7685" text-anchor="start" font-weight="normal" font-style="normal">upper row: two code words (each 1 in red)  ·  lower row: the track (marks in blue)</text>
+<text x="24" y="26" font-size="13" fill="#6b7685" text-anchor="start" font-weight="normal" font-style="normal">Each byte becomes a 16-bit code word; every 1 toggles between mark (blue) and space.</text>
+<text x="150" y="50" font-size="12" fill="#6b7685" text-anchor="start" font-weight="normal" font-style="normal">top row: two code words (1s in red)  ·  bottom row: the track (marks in blue)</text>
 <text x="24" y="106" font-size="16" fill="#253244" text-anchor="start" font-weight="bold" font-style="normal" font-family="Consolas, 'Courier New', monospace">0x92</text>
 <text x="24" y="126" font-size="12" fill="#6b7685" text-anchor="start" font-weight="normal" font-style="normal">period</text>
 <text x="24" y="142" font-size="12" fill="#6b7685" text-anchor="start" font-weight="normal" font-style="normal">16T = 2.133 µm</text>

@@ -2389,7 +2389,7 @@ def laid_turn(turn_deg, side):
 
 
 LAID_FLIP_HINT = "要手电在头顶，就在“选弧线…”里点“横躺”。"
-LAID_FLIP_HINT_EN = " For the flashlight above the head, choose \"Lay down\" in \"Adjust arc...\"."
+LAID_FLIP_HINT_EN = " To have the flashlight above the head, click \"Lay down\" in \"Choose arc…\"."
 
 
 def _laid_note(arrow, side):
@@ -2397,12 +2397,12 @@ def _laid_note(arrow, side):
     net = laid_turn((float(arrow) - ARROW_UPRIGHT) % 360.0, side)
     stands = min(net, 360.0 - net) < _ARROW_TOL
     if lang.english():
-        lamp = "above, over the figure's head" if side > 0 else "below, under the figure's feet"
+        lamp = "above the figure's head" if side > 0 else "below the figure's feet"
         if stands:
-            text = (f"The figure stands upright on the disc: hold the flashlight {lamp}, and "
+            text = (f"The figure stands upright on the disc. Hold the flashlight {lamp} and "
                     "slowly tilt the disc up and down.")
         else:
-            text = (f"The figure lies on its side on the disc: when viewing, first turn the disc {turn_words_en(net)} so that "
+            text = (f"The figure lies on its side on the disc. To view it, first rotate the disc {turn_words_en(net)} so "
                     f"the figure stands upright, hold the flashlight {lamp}, then slowly tilt the disc up and down.")
         return text if side > 0 else text + LAID_FLIP_HINT_EN
     lamp = "手电放在人物头顶上方" if side > 0 else "手电放在人物脚下方"
@@ -2442,7 +2442,8 @@ def view_note(preset, c, arrow, laid=0, why=True):
     return text
 
 
-ARROW_NAMES_EN = {"指向盘心": "toward center", "背向盘心": "away from center", "沿圆周": "along the circle", "正放": "upright"}
+ARROW_NAMES_EN = {"指向盘心": "toward the center", "背向盘心": "away from the center", "沿圆周": "along the circle",
+                  "正放": "upright"}
 
 
 def turn_words_en(turn_deg):
@@ -2460,17 +2461,17 @@ def _view_note_en(preset, c, arrow, why=True):
     turn = (arrow - ARROW_UPRIGHT) % 360.0
     effect = lang.t(EFFECT_WORDS.get(preset, preset or ""))
     if _off(turn, 0.0) < _ARROW_TOL:
-        text = f"Upright. When viewing, {move}."
+        text = f"Upright. To view it, {move}."
     else:
         how = ("upside down" if _off(turn, 180.0) < _ARROW_TOL else
                "sideways" if min(_off(turn, 90.0), _off(turn, 270.0)) < _ARROW_TOL else "at an angle")
         name = arrow_name(c, arrow, 3.0)
-        text = (f"This picture will sit {how}" + (f", arrow {ARROW_NAMES_EN[name]}" if name and name != "正放" else "")
-                + f": when viewing, first turn the disc {turn_words_en(turn)} so that the arrow points at you, then {move}.")
+        text = (f"This picture sits {how}" + (f" with the arrow {ARROW_NAMES_EN[name]}" if name and name != "正放" else "")
+                + f". To view it, first rotate the disc {turn_words_en(turn)} so the arrow points at you, then {move}.")
     need = needed_view(preset)
     if why and need is not None and need == kind and np.hypot(*c) >= 0.5 and view_kind(c, ARROW_UPRIGHT) != need:
-        text += (" Upright here, it could only be viewed by tilting the disc up and down," if need == "turn" else
-                 " Upright here, it would be viewed by turning the disc left and right,") + f" so it cannot show {effect}."
+        text += (" Placed upright here, it could only be viewed by tilting the disc up and down," if need == "turn" else
+                 " Placed upright here, it would be viewed by turning the disc left and right,") + f" so {effect} would not work."
     return text
 
 

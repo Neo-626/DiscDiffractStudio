@@ -136,7 +136,7 @@ internal sealed class CutoutDialog : DialogForm
         quick = new RadioButton { Text = "快速选择", AutoSize = true, Checked = true, Margin = new Padding(2, 9, 8, 0) };
         guide = new RadioButton { Text = "指导边缘", AutoSize = true, Margin = new Padding(0, 9, 8, 0) };
         edge = new RadioButton { Text = "柔化边缘", AutoSize = true, Margin = new Padding(0, 9, 8, 0) };
-        write = new RadioButton { Text = Lang.English ? "Write" : "写入", AutoSize = true, Margin = new Padding(0, 9, 8, 0) };
+        write = new RadioButton { Text = Lang.English ? "Add" : "写入", AutoSize = true, Margin = new Padding(0, 9, 8, 0) };
         erase = new RadioButton { Text = Lang.English ? "Erase" : "删除", AutoSize = true, Margin = new Padding(0, 9, 2, 0) };
         var brushWord = DialogLayout.Between("画笔粗细");
         brushWord.Margin = new Padding(12, 11, 2, 0);

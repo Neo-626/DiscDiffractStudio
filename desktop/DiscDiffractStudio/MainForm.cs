@@ -14,7 +14,7 @@ public sealed partial class MainForm : Form, IStudioHost
     /// <summary>The program's name, the same in both languages.</summary>
     public static string AppName => EnglishName;
     public const string EnglishName = "Disc Diffraction Studio";
-    public const string Version = "1.0.0";
+    public const string Version = "1.0.1";
     /// <summary>Where the source is published (GPL-3.0-or-later).</summary>
     public const string Homepage = "https://github.com/Neo-626/DiscDiffractStudio";
 

@@ -72,7 +72,9 @@ public static class Lang
             sb.Append(Regex.Escape(tail)).Append(@"\z");                                // \z: $ would also match before a last line break
             patterns.Add(new Pattern(new Regex(sb.ToString(), RegexOptions.Singleline | RegexOptions.CultureInvariant), en, key, Cjk.Matches(literal).Count));
         }
-        patterns.Sort((a, b) => b.Weight.CompareTo(a.Weight));                  // the most specific first
+        var ordered = patterns.OrderByDescending(p => p.Weight).ToList();          // the most specific first; ties keep the catalogue's
+        patterns.Clear();                                                          // order (a stable sort, as the engine's lang.py)
+        patterns.AddRange(ordered);
     }
 
     static string Unescape(string s) => s.Replace("{{", "{").Replace("}}", "}");
