@@ -23,6 +23,22 @@ def open_drive(letter):
     return open("\\\\.\\" + letter.rstrip("\\"), "rb", buffering=0)
 
 
+def sample_blocks(n_blocks, count, seed=1):
+    """Choose a reproducible spread of complete ECC blocks for a read-back sample."""
+    if n_blocks <= 0:
+        return []
+
+    rng = random.Random(seed)
+    even_count = max(1, count // 2)
+    if even_count == 1:
+        even = [0]
+    else:
+        even = [round(k * (n_blocks - 1) / (even_count - 1)) for k in range(even_count)]
+    edge = list(range(min(8, n_blocks))) + list(range(max(0, n_blocks - 8), n_blocks))
+    random_count = count // 2
+    return sorted(set(edge + even + [rng.randrange(n_blocks) for _ in range(random_count)]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--iso", required=True)
@@ -41,11 +57,12 @@ def main():
     n_blocks = size // BLOCK
     if args.full:
         picks = list(range(n_blocks))
+    elif args.from_lba is None:
+        if args.blocks < 1:
+            ap.error("--blocks must be at least 1")
+        picks = sample_blocks(n_blocks, args.blocks, args.seed)
     else:
-        rng = random.Random(args.seed)
-        even = [round(k * (n_blocks - 1) / (args.blocks // 2 - 1)) for k in range(args.blocks // 2)]
-        picks = sorted(set(list(range(8)) + list(range(n_blocks - 8, n_blocks)) + even
-                           + [rng.randrange(n_blocks) for _ in range(args.blocks // 2)]))
+        picks = []
     if args.from_lba is not None:                       # dense scan of one stretch, e.g. to see where reading stops
         lo, hi = args.from_lba // 16, min(n_blocks, (args.to_lba if args.to_lba is not None else size // 2048) // 16)
         picks = list(range(lo, hi, max(1, args.step)))
@@ -54,6 +71,9 @@ def main():
               "first_problems": []}
     t0 = time.time()
     last = t0
+    if not picks:
+        print("ISO contains no complete ECC blocks")
+        return finish(args, result, t0)
     try:
         disc = open_drive(args.drive)
     except OSError as e:
